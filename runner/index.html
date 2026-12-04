@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🏃 Runner</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏃</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:480px; width:100%; }
+#score { text-align:center; font-size:28px; color:var(--acc); margin-bottom:4px; font-weight:bold; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:#888; min-height:20px; }
+.wrap { position:relative; width:100%; }
+canvas { display:block; width:100%; border-radius:8px; background:#0f0f1a; touch-action:none; }
+.hint { text-align:center; font-size:12px; color:#555; margin-top:8px; }
+.best { text-align:center; font-size:13px; color:#666; margin-top:4px; }
+.btn { display:block; width:100%; padding:12px; margin-top:14px; background:var(--acc); color:#fff; border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🏃 Runner</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="status">Тапни или пробел — прыжок</div>
+    <div class="wrap"><canvas id="cv" width="440" height="260"></canvas></div>
+    <div class="best" id="best"></div>
+    <div class="hint">Тап / свайп вверх / пробел / ↑ — прыжок</div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+const bestEl = document.getElementById('best');
+const startBtn = document.getElementById('start');
+
+const W = 440, H = 260;
+const GROUND = H - 40;
+const GRAV = 0.55;
+const JUMP_V = -10.5;
+
+let running = false, dead = false;
+let score = 0, best = parseInt(localStorage.getItem('runner_best') || '0');
+let speed = 4.5;
+let player = { x: 60, y: GROUND, vy: 0, w: 26, h: 30, onGround: true, legPhase: 0 };
+let obstacles = [];
+let spawnTimer = 0, nextSpawn = 80;
+let frame = 0;
+
+function bestText() { bestEl.textContent = best > 0 ? 'Рекорд: ' + best : ''; }
+bestText();
+
+function reset() {
+  score = 0; speed = 4.5; frame = 0;
+  player.y = GROUND; player.vy = 0; player.onGround = true;
+  obstacles = []; spawnTimer = 0; nextSpawn = 90;
+  scoreEl.textContent = '0';
+  draw();
+}
+
+function jump() {
+  if (dead) { start(); return; }
+  if (!running) { start(); return; }
+  if (player.onGround) {
+    player.vy = JUMP_V;
+    player.onGround = false;
+  }
+}
+
+function start() {
+  reset();
+  running = true; dead = false;
+  statusEl.textContent = 'Беги!';
+  requestAnimationFrame(loop);
+}
+
+function die() {
+  running = false; dead = true;
+  const s = Math.floor(score);
+  if (s > best) { best = s; localStorage.setItem('runner_best', best); }
+  bestText();
+  statusEl.textContent = '💥 Crash! Счёт: ' + s + ' — тапни, чтобы заново';
+  draw();
+}
+
+function spawnObstacle() {
+  const r = Math.random();
+  let o;
+  if (r < 0.55) {
+    // ground block
+    const w = 18 + Math.floor(Math.random() * 14);
+    const h = 22 + Math.floor(Math.random() * 18);
+    o = { x: W + 20, y: GROUND - h, w, h, type: 'block' };
+  } else {
+    // floating spike — нужно НЕ прыгать / пройти под
+    const h = 18;
+    const gap = 34 + Math.floor(Math.random() * 10);
+    o = { x: W + 20, y: GROUND - gap - h, w: 34, h, type: 'spike' };
+  }
+  obstacles.push(o);
+  nextSpawn = Math.max(48, 100 - speed * 6) + Math.random() * 60;
+}
+
+function loop() {
+  if (!running) return;
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update() {
+  frame++;
+  speed += 0.0035;
+  score += 0.06 * (speed / 4.5);
+  scoreEl.textContent = Math.floor(score);
+
+  // player physics
+  player.vy += GRAV;
+  player.y += player.vy;
+  if (player.y >= GROUND) {
+    player.y = GROUND; player.vy = 0; player.onGround = true;
+  }
+  player.legPhase += 0.35;
+
+  // spawn
+  spawnTimer++;
+  if (spawnTimer >= nextSpawn) { spawnTimer = 0; spawnObstacle(); }
+
+  // move obstacles
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    o.x -= speed;
+    if (o.x + o.w < -10) { obstacles.splice(i, 1); continue; }
+    // collision (AABB with small margin)
+    const m = 4;
+    if (player.x + m < o.x + o.w && player.x + player.w - m > o.x &&
+        player.y + m < o.y + o.h && player.y + player.h - m > o.y) {
+      die();
+      return;
+    }
+  }
+}
+
+function draw() {
+  // sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0f0f1a');
+  g.addColorStop(1, '#161628');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // ground line
+  ctx.fillStyle = '#2a2a4a';
+  ctx.fillRect(0, GROUND + player.h, W, 4);
+  ctx.strokeStyle = '#3a3a5a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = (-(frame * speed) % 40); x < W; x += 40) {
+    ctx.moveTo(x, GROUND + player.h + 8);
+    ctx.lineTo(x + 20, GROUND + player.h + 8);
+  }
+  ctx.stroke();
+
+  // obstacles
+  for (const o of obstacles) {
+    if (o.type === 'block') {
+      ctx.fillStyle = '#ff6644';
+      ctx.fillRect(o.x, o.y, o.w, o.h);
+      ctx.fillStyle = '#cc4422';
+      ctx.fillRect(o.x, o.y, o.w, 4);
+    } else {
+      // spike (triangles)
+      ctx.fillStyle = '#ffcc00';
+      const n = 3, tw = o.w / n;
+      for (let i = 0; i < n; i++) {
+        const sx = o.x + i * tw;
+        ctx.beginPath();
+        ctx.moveTo(sx, o.y + o.h);
+        ctx.lineTo(sx + tw / 2, o.y);
+        ctx.lineTo(sx + tw, o.y + o.h);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  // player (runner)
+  const px = player.x, py = player.y;
+  const legSwing = player.onGround ? Math.sin(player.legPhase) * 6 : 4;
+  ctx.fillStyle = '#00ff88';
+  // body
+  ctx.fillRect(px + 6, py + 4, 14, 14);
+  // head
+  ctx.beginPath();
+  ctx.arc(px + 13, py, 6, 0, Math.PI * 2);
+  ctx.fill();
+  // legs
+  ctx.strokeStyle = '#00ff88';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(px + 10, py + 18);
+  ctx.lineTo(px + 10 + legSwing, py + 30);
+  ctx.moveTo(px + 16, py + 18);
+  ctx.lineTo(px + 16 - legSwing, py + 30);
+  ctx.stroke();
+  // arm
+  ctx.beginPath();
+  ctx.moveTo(px + 13, py + 8);
+  ctx.lineTo(px + 13 - legSwing, py + 14);
+  ctx.stroke();
+
+  if (dead) {
+    ctx.fillStyle = 'rgba(10,10,15,0.55)';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// input
+startBtn.addEventListener('click', start);
+cv.addEventListener('pointerdown', (e) => { e.preventDefault(); jump(); });
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') {
+    e.preventDefault();
+    jump();
+  }
+});
+// swipe up on page
+let touchY = null;
+document.addEventListener('touchstart', (e) => { touchY = e.touches[0].clientY; }, { passive: true });
+document.addEventListener('touchend', (e) => {
+  if (touchY === null) return;
+  const dy = touchY - e.changedTouches[0].clientY;
+  if (dy > 30) jump();
+  touchY = null;
+}, { passive: true });
+
+// initial draw
+reset();
+</script>
+</body>
+</html>
