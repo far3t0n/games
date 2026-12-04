@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Sleeper Cells — спящие клетки</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0a0e1a;
+    color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center;
+    z-index: 10; font-size: 15px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #caught .val { color: #ffd27e; }
+  #timer { color: #ff9d7e; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(5,8,16,0.85);
+    z-index: 20; text-align: center; padding: 20px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 30px; margin-bottom: 10px; color: #7ec8ff; }
+  #overlay p { font-size: 15px; line-height: 1.5; max-width: 340px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay .big { font-size: 22px; color: #8ff0c8; margin: 10px 0; }
+  #overlay button {
+    margin-top: 18px;
+    background: #1b2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    font-size: 17px; padding: 12px 30px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="hud-item">ур. <span id="level" class="val">1</span></div>
+    <div class="hud-item">счёт <span id="score" class="val">0</span></div>
+    <div class="hud-item">поймано <span id="caught" class="val">0/0</span></div>
+    <div class="hud-item">⏱ <span id="timer" class="val">0</span></div>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="overlay">
+    <h1>Спящие клетки</h1>
+    <p>Все клетки на поле дрейфуют. <b>Пара из них спит</b> — почти не двигается. На фоне общего движения их почти не видно. Найди и тапни <b>только спящих</b>.</p>
+    <p>Тап по «живой» клетке = раунд сгорел. Чем быстрее — тем выше счёт.</p>
+    <div class="big" id="ov-big"></div>
+    <p id="ov-sub"></p>
+    <button id="ov-btn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hud = {
+    level: document.getElementById('level'), score: document.getElementById('score'),
+    caught: document.getElementById('caught'), timer: document.getElementById('timer'),
+  };
+  const overlay = document.getElementById('overlay');
+  const ovBig = document.getElementById('ov-big');
+  const ovSub = document.getElementById('ov-sub');
+  const ovBtn = document.getElementById('ov-btn');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- audio ----------
+  let AC = null;
+  function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; }
+  function beep(freq, dur, type, gain, slideTo) {
+    try {
+      const ac = audio();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'sine'; o.frequency.value = freq;
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+      g.gain.value = gain || 0.12;
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+  let noiseNode = null;
+  function startNoise() {
+    try {
+      stopNoise();
+      const ac = audio();
+      const bufSize = 2 * ac.sampleRate;
+      const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      // pink-ish: lowpass white noise
+      let b0=0,b1=0,b2=0;
+      for (let i = 0; i < bufSize; i++) {
+        const w = Math.random()*2-1;
+        b0 = 0.997*b0 + 0.029*w; b1 = 0.985*b1 + 0.032*w; b2 = 0.95*b2 + 0.048*w;
+        data[i] = (b0+b1+b2)*0.35;
+      }
+      noiseNode = ac.createBufferSource();
+      noiseNode.buffer = buf; noiseNode.loop = true;
+      const g = ac.createGain(); g.gain.value = 0.02;
+      noiseNode.connect(g); g.connect(ac.destination);
+      noiseNode.start();
+    } catch (e) {}
+  }
+  function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } }
+  const sfx = {
+    catch: () => beep(800, 0.1, 'sine', 0.15, 1200),
+    err: () => beep(150, 0.15, 'sawtooth', 0.15),
+    round: () => { [400,500,650,800].forEach((f,i) => setTimeout(() => beep(f, 0.09, 'sine', 0.13), i*60)); },
+    wake: () => beep(300, 0.12, 'triangle', 0.08, 200),
+  };
+
+  // ---------- state ----------
+  let level = 1, score = 0;
+  let cells = [];   // {x,y, sleeping, phase, amp, speed, dx,dy}
+  let toCatch = 0, caught = 0;
+  let state = 'menu';
+  let roundTime = 0, roundLimit = 0;
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  function cellCount() { return Math.min(20 + (level - 1) * 5, 40); }
+  function sleeperCount() { return Math.min(1 + Math.floor((level - 1) / 3), 3); }
+  function driftSpeed() { return Math.min(18 + level * 6, 60); }
+  function sleeperAmpRatio() { return Math.max(0.08, 0.35 - level * 0.03); }
+  function roundLimitSec() { return Math.max(12, 30 - level); }
+
+  function setupLevel() {
+    cells = [];
+    const n = cellCount(), ns = sleeperCount();
+    toCatch = ns; caught = 0;
+    roundTime = 0; roundLimit = roundLimitSec();
+    const margin = 40;
+    let attempts = 0;
+    while (cells.length < n && attempts < 1000) {
+      attempts++;
+      const c = {
+        x: rnd(margin, W - margin), y: rnd(margin + 40, H - margin),
+        sleeping: false,
+        phase: rnd(0, Math.PI * 2),
+        phase2: rnd(0, Math.PI * 2),
+        amp: rnd(0.6, 1) * driftSpeed(),
+      };
+      if (cells.every(q => Math.hypot(q.x - c.x, q.y - c.y) > 34)) cells.push(c);
+    }
+    // выбрать спящих
+    const idx = [...cells.keys()].sort(() => Math.random() - 0.5).slice(0, ns);
+    const ratio = sleeperAmpRatio();
+    for (const i of idx) cells[i].sleeping = true;
+    state = 'play';
+    startNoise();
+    updateHud();
+  }
+
+  function updateHud() {
+    hud.level.textContent = level;
+    hud.score.textContent = score;
+    hud.caught.textContent = caught + '/' + toCatch;
+    hud.timer.textContent = Math.max(0, Math.ceil(roundLimit - roundTime));
+  }
+
+  // ---------- step ----------
+  function step(dt) {
+    if (state !== 'play') return;
+    roundTime += dt;
+    if (roundTime >= roundLimit) { loseRound('таймер'); return; }
+    for (const c of cells) {
+      if (c.sleeping) continue;
+      c.phase += dt * 0.9;
+      c.phase2 += dt * 0.7;
+      c.x += Math.cos(c.phase) * c.amp * dt;
+      c.y += Math.sin(c.phase2) * c.amp * dt * 0.8;
+      // wrap
+      if (c.x < 10) c.x = W - 10; if (c.x > W - 10) c.x = 10;
+      if (c.y < 50) c.y = H - 10; if (c.y > H - 10) c.y = 50;
+    }
+  }
+
+  function winRound() {
+    state = 'win';
+    stopNoise();
+    const speedBonus = Math.max(0, Math.floor((roundLimit - roundTime) * 10));
+    const zeroErr = 1; // нет ошибок (ошибка = сразу провал)
+    const bonus = 50 * level + speedBonus;
+    score += bonus;
+    sfx.round();
+    updateHud();
+    showOverlay('Все спящие пойманы!', 'Бонус за скорость: ' + speedBonus, 'Счёт: ' + score, 'Дальше (ур. ' + (level+1) + ')', () => { level++; setupLevel(); });
+  }
+
+  function loseRound(why) {
+    state = 'lose';
+    stopNoise();
+    sfx.wake();
+    showOverlay('Раунд сгорел', why, 'Счёт: ' + score, 'Ещё раз (ур. ' + level + ')', () => setupLevel());
+  }
+
+  function showOverlay(title, sub, big, btn, cb) {
+    ovBig.textContent = big || '';
+    ovSub.textContent = sub || '';
+    overlay.querySelector('h1').textContent = title;
+    ovBtn.textContent = btn;
+    ovBtn.onclick = () => { audio(); overlay.classList.add('hidden'); cb(); };
+    overlay.classList.remove('hidden');
+  }
+
+  // ---------- input ----------
+  function tap(x, y) {
+    if (state !== 'play') return;
+    let best = null, bd = 26;
+    for (const c of cells) {
+      if (c.dead) continue;
+      const d = Math.hypot(c.x - x, c.y - y);
+      if (d < bd) { bd = d; best = c; }
+    }
+    if (!best) return;
+    if (best.sleeping) {
+      best.dead = true;
+      caught++;
+      sfx.catch();
+      updateHud();
+      if (caught >= toCatch) winRound();
+    } else {
+      sfx.err();
+      loseRound('тап по «живой» клетке');
+    }
+  }
+  canvas.addEventListener('pointerdown', e => {
+    const r = canvas.getBoundingClientRect();
+    tap(e.clientX - r.left, e.clientY - r.top);
+  });
+
+  // ---------- render ----------
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(60,80,130,0.07)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+    for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    for (const c of cells) {
+      if (c.dead) continue;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 10, 0, Math.PI * 2);
+      const grd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, 10);
+      grd.addColorStop(0, '#cfe4ff'); grd.addColorStop(1, '#4a70b8');
+      ctx.fillStyle = grd;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(160,190,240,0.5)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+
+  // ---------- loop ----------
+  let last = performance.now();
+  function loop(t) {
+    const dt = Math.min((t - last) / 1000, 0.033);
+    last = t;
+    step(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  ovBtn.onclick = () => { audio(); level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); };
+})();
+</script>
+</body>
+</html>
