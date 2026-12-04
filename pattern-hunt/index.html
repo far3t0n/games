@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🧠 Паттерн-охота</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100%22><text y=%22.9em%22 font-size=%2290%22>🧠</text></svg>">
+<style>
+:root { --bg:#0a0a12; --fg:#e0e0e8; --acc:#00ffcc; --card:#12121f; --border:#2a2a4a; --good:#00ff88; --bad:#ff4466; --mut:#667; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; overflow:hidden; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); letter-spacing:1px; }
+.game { background:var(--card); border:2px solid var(--border); border-radius:14px; padding:12px; max-width:440px; width:100%; }
+#score { text-align:center; font-size:22px; color:var(--acc); margin-bottom:4px; font-variant-numeric:tabular-nums; }
+#best { text-align:center; font-size:12px; color:#6a7; margin-bottom:6px; }
+#level { text-align:center; font-size:13px; color:#889; margin-bottom:6px; }
+#status { text-align:center; margin-bottom:6px; font-size:14px; color:var(--fg); min-height:18px; }
+#seq { display:flex; justify-content:center; gap:6px; margin-bottom:10px; min-height:38px; }
+.chip { width:34px; height:34px; border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:20px; font-weight:bold; background:#0c0c18; border:2px solid var(--border); color:var(--fg); transition:all .15s; }
+.chip.done { opacity:0.25; border-color:var(--good); }
+.chip.cur { border-color:var(--acc); box-shadow:0 0 10px var(--acc); transform:scale(1.12); }
+#timerbar { height:4px; background:#1a1a2a; border-radius:2px; overflow:hidden; margin-bottom:8px; }
+#timerfill { height:100%; width:100%; background:var(--acc); transition:width .1s linear; }
+#grid { display:grid; grid-template-columns:repeat(8,1fr); gap:3px; background:#08080f; padding:6px; border-radius:10px; }
+.cell { aspect-ratio:1; display:flex; align-items:center; justify-content:center; font-size:18px; font-weight:bold; color:var(--fg); background:#101020; border-radius:6px; cursor:pointer; user-select:none; -webkit-user-select:none; transition:background .1s; }
+.cell.empty { background:transparent; cursor:default; }
+.cell.hit { background:rgba(0,255,136,0.25); opacity:0.3; }
+.cell.wrong { background:rgba(255,68,102,0.4); }
+.btn { display:block; width:100%; padding:14px; margin-top:10px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.88; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🧠 Паттерн-охота</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best"></div>
+    <div id="level"></div>
+    <div id="status">Найди последовательность в хаосе</div>
+    <div id="seq"></div>
+    <div id="timerbar"><div id="timerfill"></div></div>
+    <div id="grid"></div>
+    <button class="btn" id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+// ============ STATE ============
+let round=0, level=1, score=0, best=+(localStorage.phBest||0);
+let seq=[], seqIdx=0, cells=[], started=false, over=false;
+let roundStart=0, roundTime=0, timerId=null;
+const $ = id => document.getElementById(id);
+const MAX_ROUNDS = 5;
+
+// symbol pools per level tier
+function symPool(lv){
+    if(lv<=3) return ['A','B','C','D','E','F','G','H'];
+    if(lv<=6) return ['A','B','C','O','D','P','Q','G','I']; // O/0-ish + P/Q similar
+    return ['A','O','0','D','Q','P','B','8','6','C'];
+}
+function seqLen(lv){ return lv<=3 ? 3 : (lv<=6 ? 4 : 5); }
+function fillCount(lv){ return lv<=3 ? 40 : (lv<=6 ? 50 : 60); }
+
+// ============ AUDIO ============
+let ac;
+function audio(){ if(!ac) ac = new (window.AudioContext||window.webkitAudioContext)(); return ac; }
+function beep(freq, dur, vol, type='sine', slideTo){
+    const a = audio(); const o = a.createOscillator(); const g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, a.currentTime);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime+dur);
+    g.gain.setValueAtTime(vol, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime+dur);
+    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime+dur);
+}
+function arpeggio(freqs){ freqs.forEach((f,i)=> setTimeout(()=>beep(f,0.12,0.25,'sine'), i*90)); }
+
+// ============ SETUP ============
+function setup(){
+    round=0; score=0; over=false; started=true;
+    best=+(localStorage.phBest||0);
+    $('best').textContent = best>0 ? 'Лучший: '+best : '';
+    $('score').textContent = '0';
+    $('start').textContent = 'Играть';
+    nextRound();
+}
+function nextRound(){
+    if(round>=MAX_ROUNDS) return doGameOver();
+    round++;
+    seqIdx=0;
+    const pool = symPool(level);
+    const len = seqLen(level);
+    // build sequence (allow repeats)
+    seq=[]; for(let i=0;i<len;i++) seq.push(pool[(Math.random()*pool.length)|0]);
+    // build grid: 64 cells, fillCount with symbols, rest empty
+    // guarantee each seq symbol appears at least once
+    cells = new Array(64).fill(null);
+    const positions = [...Array(64).keys()];
+    // shuffle positions
+    for(let i=positions.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [positions[i],positions[j]]=[positions[j],positions[i]]; }
+    // place required symbols first (one per seq entry)
+    for(let i=0;i<seq.length;i++) cells[positions[i]] = seq[i];
+    // fill the rest
+    let p = seq.length;
+    while(p < fillCount(level)){
+        cells[positions[p]] = pool[(Math.random()*pool.length)|0];
+        p++;
+    }
+    roundStart = performance.now();
+    roundTime = 0;
+    renderSeq();
+    renderGrid();
+    $('level').textContent = 'Уровень '+level+' · Раунд '+round+'/'+MAX_ROUNDS;
+    $('status').textContent = 'Тапай символы по порядку';
+    startTimer();
+}
+function renderSeq(){
+    const s = $('seq'); s.innerHTML='';
+    seq.forEach((ch,i)=>{
+        const c = document.createElement('div');
+        c.className = 'chip' + (i<seqIdx?' done':'') + (i===seqIdx?' cur':'');
+        c.textContent = ch;
+        s.appendChild(c);
+    });
+}
+function renderGrid(){
+    const g = $('grid'); g.innerHTML='';
+    for(let i=0;i<64;i++){
+        const d = document.createElement('div');
+        d.className = 'cell' + (cells[i]===null?' empty':'');
+        d.textContent = cells[i]===null ? '' : cells[i];
+        d.dataset.i = i;
+        if(cells[i]!==null){
+            d.addEventListener('pointerdown', (e)=>{ e.preventDefault(); tapCell(i); });
+        }
+        g.appendChild(d);
+    }
+}
+
+// ============ TIMER ============
+function startTimer(){
+    const dur = level<=3 ? 15000 : (level<=6 ? 12000 : 10000);
+    const fill = $('timerfill');
+    const tick = ()=>{
+        if(!started || over) return;
+        const elapsed = performance.now() - roundStart;
+        const rem = Math.max(0, 1 - elapsed/dur);
+        fill.style.width = (rem*100)+'%';
+        if(rem<=0){ doMiss('Время!'); return; }
+        timerId = requestAnimationFrame(tick);
+    };
+    tick();
+}
+function stopTimer(){ if(timerId) cancelAnimationFrame(timerId); timerId=null; }
+
+// ============ TAP ============
+function tapCell(i){
+    if(!started || over || cells[i]===null) return;
+    audio();
+    const need = seq[seqIdx];
+    if(cells[i]===need){
+        // correct
+        beep(600,0.03,0.2,'square');
+        cells[i] = null;
+        seqIdx++;
+        const cellEl = $('grid').children[i];
+        cellEl.classList.add('hit');
+        cellEl.textContent='';
+        cellEl.className='cell empty hit';
+        if(seqIdx>=seq.length){
+            roundClear();
+        } else {
+            renderSeq();
+        }
+    } else {
+        // wrong
+        doMiss('Ошибся!');
+    }
+}
+function roundClear(){
+    const dur = (performance.now()-roundStart)/1000;
+    roundTime += dur;
+    stopTimer();
+    $('timerfill').style.width='100%';
+    const pts = Math.max(20, Math.round(seq.length * 100 * (2 - Math.min(1,dur/10))));
+    score += pts;
+    best = Math.max(best, score);
+    localStorage.phBest = best;
+    $('score').textContent = score;
+    $('best').textContent = 'Лучший: '+best;
+    $('status').textContent = '✅ Раунд! +'+pts;
+    arpeggio([400,500,600,800]);
+    if(round>=MAX_ROUNDS){
+        setTimeout(()=>{ level++; setup(); }, 1200);
+    } else {
+        setTimeout(nextRound, 1000);
+    }
+}
+function doMiss(reason){
+    stopTimer();
+    over=true;
+    beep(200,0.1,0.3,'sine');
+    // flash a wrong cell
+    const g = $('grid');
+    const filled = [];
+    for(let i=0;i<64;i++) if(cells[i]!==null) filled.push(i);
+    // (no specific wrong cell known on timeout; flash last tapped not tracked -> flash random)
+    const w = (Math.random()*filled.length)|0;
+    if(filled[w]!==undefined){ g.children[filled[w]].classList.add('wrong'); }
+    beep(100,0.5,0.3,'sine');
+    $('status').textContent = '💀 '+reason+' — game over';
+    $('start').textContent = 'Заново';
+}
+function doGameOver(){
+    // 5 rounds cleared -> level up handled in roundClear
+}
+
+// ============ INPUT ============
+$('start').addEventListener('click', ()=>{
+    audio();
+    level=1;
+    setup();
+});
+document.addEventListener('keydown', (e)=>{
+    if(e.key===' '||e.key==='Enter'){ e.preventDefault(); $('start').click(); }
+});
+updateHudInit();
+function updateHudInit(){
+    $('score').textContent = '0';
+    $('best').textContent = best>0 ? 'Лучший: '+best : '';
+}
+</script>
+</body>
+</html>
