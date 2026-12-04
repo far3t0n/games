@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Тёрбулент</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0a0f;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #e0e0e0;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px;
+  pointer-events: none;
+  z-index: 10;
+}
+#hud span {
+  background: rgba(10,10,15,0.7);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+#score { color: #4fc3f7; }
+#dist  { color: #a5d6a7; }
+#round { color: #ffab91; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  background: rgba(10,10,15,0.85);
+  z-index: 20;
+  pointer-events: none;
+  transition: opacity 0.3s;
+}
+#overlay.hidden { opacity: 0; }
+#overlay h1 {
+  font-size: 28px;
+  color: #4fc3f7;
+  margin-bottom: 12px;
+  letter-spacing: 2px;
+}
+#overlay p {
+  font-size: 16px;
+  color: #aaa;
+  margin-bottom: 20px;
+  text-align: center;
+  padding: 0 20px;
+}
+#overlay .final {
+  font-size: 20px;
+  color: #ffab91;
+  margin-bottom: 20px;
+}
+#overlay button {
+  background: #4fc3f7;
+  color: #0a0a0f;
+  border: none;
+  padding: 12px 32px;
+  font-size: 16px;
+  font-family: monospace;
+  border-radius: 6px;
+  cursor: pointer;
+  letter-spacing: 1px;
+}
+#overlay button:active { background: #81d4fa; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="score">SCORE: 0</span>
+  <span id="dist">0m</span>
+  <span id="round">РАУНД 1/3</span>
+</div>
+<div id="overlay">
+  <h1>ТЁРБУЛЕНТ</h1>
+  <p>Тапни в нужном направлении, чтобы компенсировать снос.<br>
+     Пролети 1000m без столкновения со стеной.</p>
+  <button id="startBtn">СТАРТ</button>
+</div>
+<script>
+// ── Perlin noise (classic 2D, simplified) ──
+const PERM = new Uint8Array(512);
+{
+  const p = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    [p[i], p[j]] = [p[j], p[i]];
+  }
+  for (let i = 0; i < 512; i++) PERM[i] = p[i & 255];
+}
+function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+function lerp(a, b, t) { return a + t * (b - a); }
+function grad(hash, x, y) {
+  const h = hash & 3;
+  const u = h < 2 ? x : y;
+  const v = h < 2 ? y : x;
+  return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
+}
+function perlin(x, y) {
+  const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+  x -= Math.floor(x); y -= Math.floor(y);
+  const u = fade(x), v = fade(y);
+  const A = PERM[X] + Y, B = PERM[X + 1] + Y;
+  return lerp(
+    lerp(grad(PERM[A], x, y),     grad(PERM[B], x - 1, y),     u),
+    lerp(grad(PERM[A + 1], x, y - 1), grad(PERM[B + 1], x - 1, y - 1), u),
+    v
+  );
+}
+
+// ── Canvas setup ──
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ── Audio ──
+let audioCtx = null;
+let streamOsc = null, streamGain = null;
+let particleOsc = null, particleGain = null;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  // Stream hum
+  streamOsc = audioCtx.createOscillator();
+  streamGain = audioCtx.createGain();
+  streamOsc.type = 'sine';
+  streamOsc.frequency.value = 80;
+  streamGain.gain.value = 0.05;
+  streamOsc.connect(streamGain).connect(audioCtx.destination);
+  streamOsc.start();
+
+  // Particle tone
+  particleOsc = audioCtx.createOscillator();
+  particleGain = audioCtx.createGain();
+  particleOsc.type = 'sine';
+  particleOsc.frequency.value = 200;
+  particleGain.gain.value = 0.02;
+  particleOsc.connect(particleGain).connect(audioCtx.destination);
+  particleOsc.start();
+}
+
+function playTap() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.value = 400;
+  g.gain.value = 0.15;
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start();
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.03);
+  osc.stop(audioCtx.currentTime + 0.04);
+}
+
+function playCrash() {
+  if (!audioCtx) return;
+  const bufferSize = audioCtx.sampleRate * 0.3;
+  const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+  const src = audioCtx.createBufferSource();
+  const g = audioCtx.createGain();
+  src.buffer = buffer;
+  g.gain.value = 0.2;
+  src.connect(g).connect(audioCtx.destination);
+  src.start();
+}
+
+function playArpeggio() {
+  if (!audioCtx) return;
+  const notes = [400, 500, 650, 800];
+  notes.forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    g.gain.value = 0.12;
+    osc.connect(g).connect(audioCtx.destination);
+    osc.start(audioCtx.currentTime + i * 0.08);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + i * 0.08 + 0.15);
+    osc.stop(audioCtx.currentTime + i * 0.08 + 0.16);
+  });
+}
+
+function playGameOver() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.value = 100;
+  g.gain.value = 0.15;
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start();
+  osc.frequency.linearRampToValueAtTime(50, audioCtx.currentTime + 0.4);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.4);
+  osc.stop(audioCtx.currentTime + 0.45);
+}
+
+// ── Game state ──
+const STATE = {
+  running: false,
+  gameOver: false,
+  score: 0,
+  round: 1,
+  maxRounds: 3,
+  distance: 0,
+  roundDist: 0,
+  taps: 0,
+  time: 0,
+  // Particle
+  px: 0, py: 0,
+  pvx: 0, pvy: 0,
+  // World
+  scrollSpeed: 2,
+  // Stream params
+  streamA: 0.3, streamF: 0.002,
+  // Wall seeds
+  wallSeed: Math.random() * 1000,
+};
+
+function getLevelParams(round) {
+  if (round <= 2) return { A: 0.3, f: 0.002, gapRatio: 0.6, swirl: false };
+  if (round <= 4) return { A: 0.5, f: 0.004, gapRatio: 0.4, swirl: false };
+  if (round <= 6) return { A: 0.7, f: 0.006, gapRatio: 0.25, swirl: true };
+  return { A: 0.9, f: 0.008, gapRatio: 0.15, swirl: true };
+}
+
+function resetRound() {
+  const p = getLevelParams(STATE.round);
+  STATE.streamA = p.A;
+  STATE.streamF = p.f;
+  STATE.px = W * 0.3;
+  STATE.py = H * 0.5;
+  STATE.pvx = 0;
+  STATE.pvy = 0;
+  STATE.roundDist = 0;
+  STATE.taps = 0;
+  STATE.wallSeed = Math.random() * 1000;
+}
+
+function startGame() {
+  STATE.running = true;
+  STATE.gameOver = false;
+  STATE.score = 0;
+  STATE.round = 1;
+  STATE.distance = 0;
+  STATE.time = 0;
+  resetRound();
+  document.getElementById('overlay').classList.add('hidden');
+}
+
+function endGame() {
+  STATE.running = false;
+  STATE.gameOver = true;
+  playGameOver();
+  const overlay = document.getElementById('overlay');
+  overlay.innerHTML = `
+    <h1>КРАШ</h1>
+    <div class="final">SCORE: ${STATE.score}</div>
+    <p>Дистанция: ${Math.floor(STATE.distance)}m</p>
+    <button id="startBtn2">ЕЩЁ РАЗ</button>
+  `;
+  overlay.classList.remove('hidden');
+  document.getElementById('startBtn2').addEventListener('click', startGame);
+}
+
+function nextRound() {
+  if (STATE.round >= STATE.maxRounds) {
+    endGame();
+    return;
+  }
+  STATE.round++;
+  STATE.score += 100; // round bonus
+  playArpeggio();
+  resetRound();
+}
+
+// ── Wall geometry ──
+function wallY(x, top) {
+  // top wall: base + perlin variation
+  const t = top ? 0.15 : 0.85;
+  const n = perlin(x * 0.003 + STATE.wallSeed, STATE.time * 0.0005);
+  // Narrow the gap at certain x positions (procedural "passes")
+  const narrow = 0.5 + 0.5 * Math.sin(x * 0.008 + STATE.wallSeed * 3);
+  const gapRatio = getLevelParams(STATE.round).gapRatio;
+  const gapHalf = H * gapRatio * 0.5 * (0.5 + 0.5 * narrow);
+  const center = H * 0.5 + n * H * 0.15;
+  return top ? center - gapHalf : center + gapHalf;
+}
+
+// ── Input ──
+let lastTapX = 0, lastTapY = 0;
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const touch = e.touches[0];
+  tap(touch.clientX, touch.clientY);
+}, { passive: false });
+canvas.addEventListener('mousedown', (e) => tap(e.clientX, e.clientY));
+
+function tap(x, y) {
+  if (!STATE.running) return;
+  initAudio();
+  const dx = x - STATE.px;
+  const dy = y - STATE.py;
+  const d = Math.sqrt(dx * dx + dy * dy) || 1;
+  const IMPULSE = 4;
+  STATE.pvx += (dx / d) * IMPULSE;
+  STATE.pvy += (dy / d) * IMPULSE;
+  STATE.taps++;
+  playTap();
+  lastTapX = x; lastTapY = y;
+}
+
+// ── Main loop ──
+let lastTime = 0;
+function loop(timestamp) {
+  const dt = Math.min((timestamp - lastTime) / 16.67, 3); // normalize to ~60fps units
+  lastTime = timestamp;
+  if (STATE.running) update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+function update(dt) {
+  STATE.time += dt * 16.67;
+  const p = getLevelParams(STATE.round);
+
+  // Perlin-based flow field at particle position
+  const nx = perlin(STATE.px * p.f, STATE.time * 0.001 + STATE.wallSeed);
+  const ny = perlin(STATE.px * p.f + 100, STATE.time * 0.001 + STATE.wallSeed);
+  const flowVx = nx * p.A * 2;
+  const flowVy = ny * p.A * 2;
+
+  // Swirl zones (round 5+)
+  let swirlFx = 0, swirlFy = 0;
+  if (p.swirl) {
+    const swirlPhase = STATE.time * 0.002;
+    const angle = perlin(STATE.px * 0.005 + swirlPhase, STATE.py * 0.005) * Math.PI * 2;
+    swirlFx = Math.cos(angle) * p.A;
+    swirlFy = Math.sin(angle) * p.A;
+  }
+
+  // Apply flow (anti-gravity: flow pushes particle)
+  STATE.pvx += flowVx * dt * 0.3;
+  STATE.pvy += (flowVy + swirlFy) * dt * 0.3;
+
+  // Damping
+  STATE.pvx *= Math.pow(0.99, dt);
+  STATE.pvy *= Math.pow(0.99, dt);
+
+  // Scroll: world moves left, particle stays roughly in place
+  const scrollV = STATE.scrollSpeed * dt;
+  STATE.px -= scrollV;
+  STATE.py += STATE.pvy * dt;
+
+  // Keep particle in screen x range
+  if (STATE.px < W * 0.15) STATE.px = W * 0.15;
+
+  // Distance
+  STATE.roundDist += scrollV;
+  STATE.distance += scrollV;
+
+  // Wall collision
+  const topWall = wallY(STATE.px, true);
+  const botWall = wallY(STATE.px, false);
+  if (STATE.py - 6 < topWall || STATE.py + 6 > botWall) {
+    playCrash();
+    endGame();
+    return;
+  }
+
+  // Round complete
+  if (STATE.roundDist >= 1000) {
+    const tapBonus = Math.max(0, 50 - STATE.taps);
+    STATE.score += 100 + tapBonus;
+    nextRound();
+    return;
+  }
+
+  // Update audio
+  if (audioCtx && streamOsc) {
+    const speed = Math.sqrt(flowVx * flowVx + flowVy * flowVy);
+    streamOsc.frequency.value = 60 + speed * 40;
+    streamGain.gain.value = 0.03 + speed * 0.03;
+  }
+  if (audioCtx && particleOsc) {
+    const centerOffset = Math.abs(STATE.py - H * 0.5) / (H * 0.5);
+    particleOsc.frequency.value = 200 + centerOffset * 200;
+  }
+
+  // HUD
+  document.getElementById('score').textContent = `SCORE: ${STATE.score}`;
+  document.getElementById('dist').textContent = `${Math.floor(STATE.roundDist)}m / 1000m`;
+  document.getElementById('round').textContent = `РАУНД ${STATE.round}/${STATE.maxRounds}`;
+}
+
+// ── Render ──
+function render() {
+  ctx.fillStyle = '#0a0a0f';
+  ctx.fillRect(0, 0, W, H);
+
+  if (!STATE.running && !STATE.gameOver) {
+    // Pre-game: show subtle grid
+    ctx.strokeStyle = 'rgba(79,195,247,0.05)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += 40) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    }
+    for (let y = 0; y < H; y += 40) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    }
+    return;
+  }
+
+  const p = getLevelParams(STATE.round);
+
+  // Walls
+  ctx.beginPath();
+  const wallStep = 4;
+  // Top wall
+  ctx.moveTo(0, wallY(0, true));
+  for (let x = wallStep; x <= W; x += wallStep) {
+    ctx.lineTo(x, wallY(x, true));
+  }
+  ctx.lineTo(W, 0);
+  ctx.lineTo(0, 0);
+  ctx.closePath();
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fill();
+
+  // Bottom wall
+  ctx.beginPath();
+  ctx.moveTo(0, wallY(0, false));
+  for (let x = wallStep; x <= W; x += wallStep) {
+    ctx.lineTo(x, wallY(x, false));
+  }
+  ctx.lineTo(W, H);
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fill();
+
+  // Wall edges
+  ctx.strokeStyle = '#4fc3f7';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, wallY(0, true));
+  for (let x = wallStep; x <= W; x += wallStep) ctx.lineTo(x, wallY(x, true));
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(0, wallY(0, false));
+  for (let x = wallStep; x <= W; x += wallStep) ctx.lineTo(x, wallY(x, false));
+  ctx.stroke();
+
+  // Flow field visualization (subtle arrows)
+  ctx.strokeStyle = 'rgba(79,195,247,0.08)';
+  ctx.lineWidth = 1;
+  const gridSpacing = 60;
+  for (let gx = 0; gx < W; gx += gridSpacing) {
+    for (let gy = 0; gy < H; gy += gridSpacing) {
+      const fx = perlin(gx * p.f, STATE.time * 0.001) * p.A * 30;
+      const fy = perlin(gx * p.f + 100, STATE.time * 0.001) * p.A * 30;
+      const mag = Math.sqrt(fx * fx + fy * fy);
+      if (mag > 0.5) {
+        const nx = fx / mag, ny = fy / mag;
+        ctx.beginPath();
+        ctx.moveTo(gx - nx * 8, gy - ny * 8);
+        ctx.lineTo(gx + nx * 8, gy + ny * 8);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Particle
+  if (STATE.running) {
+    // Glow
+    const grad = ctx.createRadialGradient(STATE.px, STATE.py, 0, STATE.px, STATE.py, 20);
+    grad.addColorStop(0, 'rgba(79,195,247,0.5)');
+    grad.addColorStop(1, 'rgba(79,195,247,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(STATE.px, STATE.py, 20, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Core
+    ctx.fillStyle = '#4fc3f7';
+    ctx.beginPath();
+    ctx.arc(STATE.px, STATE.py, 6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Velocity indicator
+    ctx.strokeStyle = 'rgba(79,195,247,0.4)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(STATE.px, STATE.py);
+    ctx.lineTo(STATE.px + STATE.pvx * 5, STATE.py + STATE.pvy * 5);
+    ctx.stroke();
+  }
+}
+
+// ── Start button ──
+document.getElementById('startBtn').addEventListener('click', () => {
+  initAudio();
+  startGame();
+});
+
+requestAnimationFrame(loop);
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
