@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Бросок — momentum-loom</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0c10;
+  color: #c8d0dc;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+#wrap {
+  position: relative;
+  width: 100vw; height: 100vh;
+  display: flex; flex-direction: column;
+  align-items: center;
+}
+#hud {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  max-width: 520px;
+  padding: 10px 14px 4px;
+  font-size: 14px;
+  z-index: 10;
+}
+#hud .item { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+#hud .label { font-size: 10px; color: #5a6470; text-transform: uppercase; letter-spacing: 1px; }
+#hud .val { font-size: 18px; font-weight: 700; color: #e8eef4; }
+#hud .val.gold { color: #f0c040; }
+#hud .val.red { color: #e05050; }
+#hud .val.cyan { color: #40c8e0; }
+#canvas-wrap {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+canvas { display: block; touch-action: none; }
+#msg {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 22px;
+  font-weight: 800;
+  color: #f0c040;
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s;
+  z-index: 20;
+  text-shadow: 0 0 20px rgba(240,192,64,0.5);
+}
+#msg.show { opacity: 1; }
+#msg.fail { color: #e05050; text-shadow: 0 0 20px rgba(224,80,80,0.5); }
+#hint {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  color: #4a5460;
+  text-align: center;
+  pointer-events: none;
+  z-index: 10;
+  max-width: 90%;
+}
+#order-strip {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  z-index: 15;
+  pointer-events: none;
+}
+#order-strip .dot {
+  width: 26px; height: 26px;
+  border-radius: 50%;
+  border: 2px solid #3a4450;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 800;
+  color: #5a6470;
+}
+#order-strip .dot.done { border-color: #40c870; color: #40c870; box-shadow: 0 0 10px rgba(64,200,112,0.4); }
+#order-strip .dot.next { border-color: #f0c040; color: #f0c040; box-shadow: 0 0 10px rgba(240,192,64,0.4); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="item"><span class="label">Счёт</span><span class="val gold" id="score">0</span></div>
+    <div class="item"><span class="label">Уровень</span><span class="val cyan" id="level">1</span></div>
+    <div class="item"><span class="label">Тапы</span><span class="val" id="taps">0</span></div>
+    <div class="item"><span class="label">Порядок</span><span class="val" id="prog">1/3</span></div>
+  </div>
+  <div id="canvas-wrap">
+    <canvas id="cv"></canvas>
+    <div id="order-strip"></div>
+    <div id="msg"></div>
+    <div id="hint">Левая половина — повернуть ↖ · Правая половина — повернуть ↗<br>Нить летит по инерции, проткни кольца по порядку</div>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+'use strict';
+
+// --- Canvas ---
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+function resize() {
+  const wrap = document.getElementById('canvas-wrap');
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  cv.width = W * DPR;
+  cv.height = H * DPR;
+  cv.style.width = W + 'px';
+  cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+
+// --- Web Audio ---
+let AC = null;
+function audio() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function beep(freq, dur, type = 'sine', vol = 0.15, freqEnd = null) {
+  const ac = audio();
+  const o = ac.createOscillator();
+  const g = ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (freqEnd) o.frequency.exponentialRampToValueAtTime(freqEnd, ac.currentTime + dur);
+  g.gain.setValueAtTime(vol, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+function arpeggio(freqs, dur, vol = 0.12) {
+  const ac = audio();
+  freqs.forEach((f, i) => {
+    setTimeout(() => beep(f, dur, 'sine', vol), i * 60);
+  });
+}
+// flying hum (continuous)
+let humOsc = null, humGain = null;
+function humStart(speed) {
+  const ac = audio();
+  if (humOsc) { humOsc.stop(); humGain.disconnect(); humOsc = null; humGain = null; }
+  humOsc = ac.createOscillator();
+  humGain = ac.createGain();
+  humOsc.type = 'sine';
+  humOsc.frequency.setValueAtTime(600, ac.currentTime);
+  humGain.gain.setValueAtTime(Math.min(0.05, speed * 0.006), ac.currentTime);
+  humOsc.connect(humGain); humGain.connect(ac.destination);
+  humOsc.start();
+}
+function humStop() {
+  if (humOsc) { try { humOsc.stop(); } catch(e){} humGain.disconnect(); humOsc = null; humGain = null; }
+}
+
+// --- Game state ---
+const S = {
+  level: 1,
+  score: 0,
+  taps: 0,
+  rings: [],       // {x,y,r,done}
+  pegs: [],        // {x,y,r}
+  thread: null,    // {x,y,angle,speed}
+  nextRing: 0,     // index of next ring to hit
+  alive: true,
+  timer: 0,
+  maxTimer: 0,
+  turnStep: 30 * Math.PI / 180,
+  ringTrail: [],   // trail of last positions
+  msg: '',
+  msgTimer: 0,
+  started: false,
+};
+
+// Level config
+function levelCfg(lv) {
+  if (lv <= 3) return { rings: 3, pegs: 4, speed: 3, turnDeg: 30, moveRings: false, timer: 0 };
+  if (lv <= 6) return { rings: 4, pegs: 6, speed: 4, turnDeg: 25, moveRings: false, timer: 0 };
+  return { rings: 5, pegs: 8, speed: 5, turnDeg: 20, moveRings: true, timer: 60 };
+}
+
+function rand(min, max) { return min + Math.random() * (max - min); }
+
+function spawnLevel(lv) {
+  const cfg = levelCfg(lv);
+  S.level = lv;
+  S.taps = 0;
+  S.nextRing = 0;
+  S.alive = true;
+  S.ringTrail = [];
+  S.turnStep = cfg.turnDeg * Math.PI / 180;
+  S.timer = cfg.timer;
+  S.maxTimer = cfg.timer;
+  humStop();
+
+  // Field margins
+  const m = 40;
+  const fx = m, fy = m, fw = W - 2 * m, fh = H - 2 * m;
+
+  // Rings: spaced apart, not too close to corners
+  S.rings = [];
+  const nR = cfg.rings;
+  for (let i = 0; i < nR; i++) {
+    let x, y, ok = false, tries = 0;
+    while (!ok && tries < 200) {
+      x = rand(fx + 60, fx + fw - 60);
+      y = rand(fy + 60, fy + fh - 60);
+      ok = true;
+      for (const r of S.rings) {
+        if (Math.hypot(r.x - x, r.y - y) < 110) { ok = false; break; }
+      }
+      // not too close to spawn (bottom-left)
+      if (x < fx + 100 && y > fy + fh - 100) ok = false;
+      tries++;
+    }
+    S.rings.push({ x, y, r: 28, done: false, ox: x, oy: y, phase: rand(0, Math.PI * 2), orbit: cfg.moveRings ? rand(12, 24) : 0 });
+  }
+
+  // Pegs: avoid overlapping rings and spawn
+  S.pegs = [];
+  const nP = cfg.pegs;
+  for (let i = 0; i < nP; i++) {
+    let x, y, ok = false, tries = 0;
+    while (!ok && tries < 300) {
+      x = rand(fx + 30, fx + fw - 30);
+      y = rand(fy + 30, fy + fh - 30);
+      ok = true;
+      for (const r of S.rings) if (Math.hypot(r.x - x, r.y - y) < 70) { ok = false; break; }
+      for (const p of S.pegs) if (Math.hypot(p.x - x, p.y - y) < 50) { ok = false; break; }
+      if (x < fx + 80 && y > fy + fh - 80) ok = false;
+      tries++;
+    }
+    S.pegs.push({ x, y, r: 10 });
+  }
+
+  // Thread spawn: bottom-left, initial vector to the right
+  S.thread = {
+    x: fx + 30,
+    y: fy + fh - 30,
+    angle: -Math.PI / 6,  // slightly up-right
+    speed: cfg.speed,
+  };
+
+  updateHUD();
+  updateOrderStrip();
+  showMsg('Уровень ' + lv, false, 1.2);
+}
+
+// --- HUD ---
+function updateHUD() {
+  document.getElementById('score').textContent = S.score;
+  document.getElementById('level').textContent = S.level;
+  document.getElementById('taps').textContent = S.taps;
+  const total = S.rings.length;
+  document.getElementById('prog').textContent = S.nextRing + '/' + total;
+}
+
+function updateOrderStrip() {
+  const strip = document.getElementById('order-strip');
+  strip.innerHTML = '';
+  S.rings.forEach((r, i) => {
+    const d = document.createElement('div');
+    d.className = 'dot' + (r.done ? ' done' : (i === S.nextRing ? ' next' : ''));
+    d.textContent = i + 1;
+    strip.appendChild(d);
+  });
+}
+
+function showMsg(text, fail = false, dur = 1.5) {
+  const el = document.getElementById('msg');
+  el.textContent = text;
+  el.className = fail ? 'show fail' : 'show';
+  S.msgTimer = dur;
+}
+
+// --- Input ---
+function onInput(clientX, clientY) {
+  const rect = cv.getBoundingClientRect();
+  const x = clientX - rect.left;
+  if (!S.alive) return;
+  audio(); // ensure ctx
+  const right = x > W / 2;
+  S.thread.angle += right ? S.turnStep : -S.turnStep;
+  S.taps++;
+  beep(300, 0.05, 'square', 0.1);
+  updateHUD();
+}
+
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  onInput(e.clientX, e.clientY);
+});
+// touch fallback for older mobile
+cv.addEventListener('touchstart', e => {
+  e.preventDefault();
+  for (const t of e.changedTouches) onInput(t.clientX, t.clientY);
+}, { passive: false });
+
+// --- Physics ---
+function distToSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = 0;
+  if (len2 > 0) t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  const cx = ax + t * dx, cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+
+function reflectAngle(angle, nx, ny) {
+  // reflect direction vector about normal (nx,ny)
+  const dx = Math.cos(angle), dy = Math.sin(angle);
+  const dot = dx * nx + dy * ny;
+  const rx = dx - 2 * dot * nx;
+  const ry = dy - 2 * dot * ny;
+  return Math.atan2(ry, rx);
+}
+
+function stepPhysics(dt) {
+  if (!S.alive || !S.thread) return;
+
+  const th = S.thread;
+  const vx = Math.cos(th.angle) * th.speed;
+  const vy = Math.sin(th.angle) * th.speed;
+
+  // Sub-step for stable collision at speed 5
+  const steps = Math.ceil(th.speed / 2);
+  const sx = vx / steps, sy = vy / steps;
+
+  for (let s = 0; s < steps && S.alive; s++) {
+    const oldX = th.x, oldY = th.y;
+    th.x += sx;
+    th.y += sy;
+
+    // Boundary: left/right/top/bottom of field
+    const m = 12;
+    if (th.x < m || th.x > W - m || th.y < m || th.y > H - m) {
+      // out of bounds -> round over
+      failRound('Вылет!');
+      return;
+    }
+
+    // Peg collision
+    for (const p of S.pegs) {
+      const d = Math.hypot(th.x - p.x, th.y - p.y);
+      if (d < p.r + 3) {
+        // normal from peg center to thread
+        let nx = (th.x - p.x) / d, ny = (th.y - p.y) / d;
+        if (d < 0.001) { nx = 1; ny = 0; }
+        th.angle = reflectAngle(th.angle, nx, ny);
+        // push out
+        const push = (p.r + 3) - d + 0.5;
+        th.x += nx * push;
+        th.y += ny * push;
+        beep(200, 0.08, 'triangle', 0.12);
+        break;
+      }
+    }
+
+    // Ring collision (check next ring only for scoring, but detect wrong-order)
+    for (let i = 0; i < S.rings.length; i++) {
+      const r = S.rings[i];
+      const d = Math.hypot(th.x - r.x, th.y - r.y);
+      if (d < r.r) {
+        if (i === S.nextRing) {
+          r.done = true;
+          S.nextRing++;
+          S.score += 100;
+          arpeggio([600, 900], 0.12, 0.12);
+          updateHUD();
+          updateOrderStrip();
+          if (S.nextRing >= S.rings.length) {
+            // all rings done
+            levelComplete();
+          }
+        } else if (!r.done) {
+          // wrong order
+          failRound('Порядок! Кольцо ' + (i + 1));
+          return;
+        }
+        break;
+      }
+    }
+  }
+
+  // Trail
+  S.ringTrail.push({ x: th.x, y: th.y, a: th.angle });
+  if (S.ringTrail.length > 14) S.ringTrail.shift();
+
+  // Timer
+  if (S.maxTimer > 0) {
+    S.timer -= dt;
+    if (S.timer <= 0) {
+      failRound('Время!');
+      return;
+    }
+  }
+
+  // Moving rings
+  for (const r of S.rings) {
+    if (r.orbit > 0) {
+      r.phase += dt * 0.8;
+      r.x = r.ox + Math.cos(r.phase) * r.orbit;
+      r.y = r.oy + Math.sin(r.phase) * r.orbit;
+    }
+  }
+}
+
+function failRound(reason) {
+  S.alive = false;
+  humStop();
+  beep(80, 0.25, 'sawtooth', 0.18);
+  // penalty: taps cost
+  S.score = Math.max(0, S.score - S.taps * 5);
+  updateHUD();
+  showMsg(reason, true, 1.8);
+  setTimeout(() => spawnLevel(S.level + 1), 1900);
+}
+
+function levelComplete() {
+  S.alive = false;
+  humStop();
+  // bonus for minimal turns
+  const cfg = levelCfg(S.level);
+  const minTurns = cfg.rings * 2;
+  const bonus = Math.max(0, (minTurns * 2 - S.taps)) * 10;
+  S.score += 200 + bonus;
+  arpeggio([500, 1000, 1500], 0.35, 0.14);
+  updateHUD();
+  showMsg('Уровень пройден! +' + (200 + bonus), false, 1.8);
+  setTimeout(() => spawnLevel(S.level + 1), 1900);
+}
+
+// --- Rendering ---
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background subtle grid
+  ctx.strokeStyle = 'rgba(40,48,60,0.3)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 40) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += 40) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  // Field border
+  ctx.strokeStyle = 'rgba(60,72,88,0.5)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(8, 8, W - 16, H - 16);
+
+  // Rings
+  S.rings.forEach((r, i) => {
+    const isNext = i === S.nextRing;
+    const isDone = r.done;
+    let color = isDone ? 'rgba(64,200,112,0.7)' : (isNext ? 'rgba(240,192,64,0.8)' : 'rgba(80,96,112,0.5)');
+    // outer glow for next
+    if (isNext) {
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.r + 6, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(240,192,64,0.25)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = isNext ? 3 : 2;
+    ctx.stroke();
+    // number
+    ctx.fillStyle = isDone ? '#40c870' : (isNext ? '#f0c040' : '#5a6470');
+    ctx.font = '700 14px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText((i + 1), r.x, r.y);
+  });
+
+  // Pegs
+  for (const p of S.pegs) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fillStyle = '#2a3440';
+    ctx.fill();
+    ctx.strokeStyle = '#4a5a6a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // highlight
+    ctx.beginPath();
+    ctx.arc(p.x - 2, p.y - 2, p.r * 0.4, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(120,140,160,0.3)';
+    ctx.fill();
+  }
+
+  // Trail
+  if (S.ringTrail.length > 1) {
+    for (let i = 1; i < S.ringTrail.length; i++) {
+      const a = S.ringTrail[i - 1], b = S.ringTrail[i];
+      const alpha = (i / S.ringTrail.length) * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = `rgba(100,200,240,${alpha})`;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+  }
+
+  // Thread (the projectile)
+  if (S.thread && S.alive) {
+    const th = S.thread;
+    const dx = Math.cos(th.angle), dy = Math.sin(th.angle);
+    // body: short arrow/needle 18px long
+    const len = 18;
+    const bx = th.x - dx * len * 0.5, by = th.y - dy * len * 0.5;
+    const tx = th.x + dx * len * 0.5, ty = th.y + dy * len * 0.5;
+    // glow
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.lineTo(tx, ty);
+    ctx.strokeStyle = 'rgba(100,200,240,0.3)';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    // core
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.lineTo(tx, ty);
+    ctx.strokeStyle = '#64c8f0';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    // head
+    ctx.beginPath();
+    ctx.arc(tx, ty, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#a0e0ff';
+    ctx.fill();
+
+    // Predicted path (dashed, a few steps ahead)
+    let px = th.x, py = th.y, pang = th.angle;
+    const pvx = Math.cos(pang) * th.speed, pvy = Math.sin(pang) * th.speed;
+    ctx.setLineDash([4, 6]);
+    ctx.strokeStyle = 'rgba(100,200,240,0.15)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    let hitPeg = false;
+    for (let k = 0; k < 40 && !hitPeg; k++) {
+      px += pvx; py += pvy;
+      if (px < 8 || px > W - 8 || py < 8 || py > H - 8) break;
+      for (const p of S.pegs) {
+        if (Math.hypot(px - p.x, py - p.y) < p.r + 3) { hitPeg = true; break; }
+      }
+      ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Timer arc
+  if (S.maxTimer > 0 && S.alive) {
+    const tFrac = S.timer / S.maxTimer;
+    const cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.42;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, -Math.PI / 2, -Math.PI / 2 + tFrac * Math.PI * 2);
+    ctx.strokeStyle = tFrac > 0.3 ? 'rgba(240,192,64,0.25)' : 'rgba(224,80,80,0.5)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = tFrac > 0.3 ? '#8a94a0' : '#e05050';
+    ctx.font = '14px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(Math.ceil(S.timer) + 'с', cx, cy - R);
+  }
+}
+
+// --- Main loop ---
+let lastT = 0;
+function loop(t) {
+  const dt = Math.min((t - lastT) / 1000, 0.05);
+  lastT = t;
+
+  if (S.alive && S.thread) {
+    stepPhysics(dt);
+    if (S.alive) humStart(S.thread.speed);
+  }
+
+  // msg timer
+  if (S.msgTimer > 0) {
+    S.msgTimer -= dt;
+    if (S.msgTimer <= 0) {
+      document.getElementById('msg').className = '';
+    }
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// --- Start ---
+resize();
+spawnLevel(1);
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
