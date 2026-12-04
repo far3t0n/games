@@ -25,6 +25,13 @@ h1 { font-size:22px; margin:0 0 4px; color:var(--acc); }
 .count { color:var(--mut); font-size:12px; margin-bottom:16px; }
 .btt { position:fixed; bottom:20px; right:20px; background:var(--card); border:1px solid var(--border); color:var(--fg); padding:8px 12px; border-radius:8px; cursor:pointer; font-size:14px; opacity:0.7; transition:opacity .2s; }
 .btt:hover { opacity:1; }
+
+.badge { display:inline-block; font-size:9px; padding:1px 5px; border-radius:3px; margin-left:4px; vertical-align:middle; font-weight:600; letter-spacing:.3px; }
+.badge-vanilla { background:#2a2a3a; color:#8a8f9c; }
+.badge-preact { background:#673AB8; color:#fff; }
+.badge-svelte { background:#FF3E00; color:#fff; }
+.badge-canvas { background:#1a3a2a; color:#00ff88; }
+.badge-csssvg { background:#1a2a3a; color:#66bbff; }
 </style>
 </head>
 <body>
@@ -38,37 +45,41 @@ h1 { font-size:22px; margin:0 0 4px; color:var(--acc); }
 <button class="btt" onclick="window.scrollTo({top:0,behavior:'smooth'})">↑</button>
 <script>
 const games = [
-  { name:"2048", href:"2048/", desc:"Игра", cat:"puzzles" },
-  { name:"Баланс на палке", href:"balance-beam/", desc:"Игра", cat:"misc" },
-  { name:"🧱 Breakout", href:"breakout/", desc:"Игра", cat:"arcades" },
-  { name:"🫧 Bubble Tap", href:"bubble-tap/", desc:"Игра", cat:"misc" },
-  { name:"🎯 Catch", href:"catch/", desc:"Игра", cat:"misc" },
-  { name:"🎨 Color Match", href:"color-match/", desc:"Игра", cat:"misc" },
-  { name:"🛡️ Dodger", href:"dodger/", desc:"Игра", cat:"misc" },
-  { name:"Экосистема", href:"ecosystem/", desc:"Игра", cat:"misc" },
-  { name:"🐦 Flappy (Svelte)", href:"flappy-svelte/", desc:"Игра", cat:"misc" },
-  { name:"🐦 Flappy (Vanilla)", href:"flappy-vanilla/", desc:"Игра", cat:"misc" },
-  { name:"🪙 Flip Coins", href:"flip/", desc:"Игра", cat:"misc" },
-  { name:"🌊 Flood-It", href:"flood/", desc:"Игра", cat:"misc" },
-  { name:"Gravity Well — гравитационный колодец", href:"gravity-well/", desc:"Игра", cat:"misc" },
-  { name:"⚡ Light Speed", href:"light-speed/", desc:"Игра", cat:"misc" },
-  { name:"Magnetic Threads — магнитные нити", href:"magnetic-threads/", desc:"Удерживай палец — магнит притягивает частицы.", cat:"misc" },
-  { name:"🌀 Лабиринт", href:"maze/", desc:"Игра", cat:"misc" },
-  { name:"🧠 Memory", href:"memory/", desc:"Игра", cat:"misc" },
-  { name:"🫧 Merge Pop", href:"merge-pop/", desc:"Игра", cat:"misc" },
-  { name:"🪐 Orbit", href:"orbit/", desc:"Игра", cat:"misc" },
-  { name:"🧠 Паттерн-охота", href:"pattern-hunt/", desc:"Игра", cat:"misc" },
-  { name:"🐦 Flappy (Preact)", href:"preact/", desc:"Игра", cat:"misc" },
-  { name:"💓 Пульс", href:"pulse/", desc:"Игра", cat:"misc" },
-  { name:"⚡ Reaction", href:"reaction/", desc:"Игра", cat:"misc" },
-  { name:"🏃 Runner", href:"runner/", desc:"Игра", cat:"misc" },
-  { name:"🪜 Slip", href:"slip/", desc:"Игра", cat:"misc" },
-  { name:"🐍 Snake", href:"snake/", desc:"Игра", cat:"arcades" },
-  { name:"🏗️ Stack Tower", href:"stack/", desc:"Игра", cat:"misc" },
-  { name:"🏓 Tap Pong", href:"tap-pong/", desc:"Игра", cat:"arcades" },
-  { name:"🎵 Tap Rhythm", href:"tap-rhythm/", desc:"Игра", cat:"misc" },
-  { name:"⚡ Tap Speed", href:"tapspeed/", desc:"Игра", cat:"misc" },
-  { name:"🔨 Whack", href:"whack/", desc:"Игра", cat:"misc" },
+  { name:"2048", href:"2048/", desc:"Игра", cat:"puzzles" , tech:"csssvg" },
+  { name:"Баланс на палке", href:"balance-beam/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🧱 Breakout", href:"breakout/", desc:"Игра", cat:"arcades" , tech:"canvas" },
+  { name:"🫧 Bubble Tap", href:"bubble-tap/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🎯 Catch", href:"catch/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🎨 Color Match", href:"color-match/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🛡️ Dodger", href:"dodger/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"Экосистема", href:"ecosystem/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🐦 Flappy (Svelte)", href:"flappy-svelte/", desc:"Игра", cat:"misc" , tech:"svelte" },
+  { name:"🐦 Flappy (Vanilla)", href:"flappy-vanilla/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🪙 Flip Coins", href:"flip/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🌊 Flood-It", href:"flood/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"Gravity Well — гравитационный колодец", href:"gravity-well/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"⚡ Light Speed", href:"light-speed/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"Magnetic Threads — магнитные нити", href:"magnetic-threads/", desc:"Удерживай палец — магнит притягивает частицы.", cat:"misc" , tech:"canvas" },
+  { name:"🌀 Лабиринт", href:"maze/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🧠 Memory", href:"memory/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🫧 Merge Pop", href:"merge-pop/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🪐 Orbit", href:"orbit/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🧠 Паттерн-охота", href:"pattern-hunt/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🐦 Flappy (Preact)", href:"preact/", desc:"Игра", cat:"misc" , tech:"preact" },
+  { name:"💓 Пульс", href:"pulse/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"⚡ Reaction", href:"reaction/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🏃 Runner", href:"runner/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🪜 Slip", href:"slip/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🐍 Snake", href:"snake/", desc:"Игра", cat:"arcades" , tech:"canvas" },
+  { name:"🏗️ Stack Tower", href:"stack/", desc:"Игра", cat:"misc" , tech:"canvas" },
+  { name:"🏓 Tap Pong", href:"tap-pong/", desc:"Игра", cat:"arcades" , tech:"canvas" },
+  { name:"🎵 Tap Rhythm", href:"tap-rhythm/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"⚡ Tap Speed", href:"tapspeed/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🔨 Whack", href:"whack/", desc:"Игра", cat:"misc" , tech:"csssvg" },
+  { name:"🌀 Echo Maze", href:"echo-maze/", desc:"Лабиринт с эхо-эффектом.", cat:"puzzles", tech:"canvas" },
+  { name:"🌉 Pendulum Bridge", href:"pendulum-bridge/", desc:"Перейди по маятникам.", cat:"arcades", tech:"canvas" },
+  { name:"🛏️ Sleeper Cells", href:"sleeper-cells/", desc:"Активируй спящие клетки.", cat:"puzzles", tech:"canvas" },
+  { name:"🌈 Spectrum", href:"spectrum/", desc:"Собери спектр.", cat:"misc", tech:"canvas" },
 ];
 
 const cats = {
@@ -99,7 +110,10 @@ function render(filter) {
             const a = document.createElement('a');
             a.className = 'card';
             a.href = g.href;
-            a.innerHTML = `<h3>${g.name}</h3><p>${g.desc}</p>`;
+            const techLabels = {vanilla:"JS", preact:"Preact", svelte:"Svelte", vue:"Vue", alpine:"Alpine", canvas:"Canvas", csssvg:"CSS+SVG"};
+            const techColors = {vanilla:"#8a8f9c", preact:"#673AB8", svelte:"#FF3E00", vue:"#42b883", alpine:"#7dc8ff", canvas:"#00ff88", csssvg:"#66bbff"};
+            const badge = g.tech ? `<span class="badge" style="background:${techColors[g.tech]||'#2a2a3a'};color:${g.tech==='canvas'||g.tech==='svelte'?'#fff':techColors[g.tech]}">${techLabels[g.tech]||g.tech}</span>` : '';
+            a.innerHTML = `<h3>${g.name}${badge}</h3><p>${g.desc}</p>`;
             grid.appendChild(a);
             shown++;
         });
