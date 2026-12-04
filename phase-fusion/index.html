@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Фазовое слияние</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #07070c;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #e0e0e0;
+  -webkit-tap-highlight-color: transparent;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 14px; pointer-events: none; z-index: 10;
+}
+#hud span {
+  background: rgba(8,8,14,0.72);
+  padding: 4px 12px; border-radius: 5px;
+  font-size: 14px; letter-spacing: 1px;
+}
+#score { color: #ffd54f; }
+#level { color: #4fc3f7; }
+#miss  { color: #ef5350; }
+#fused { color: #69f0ae; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  background: rgba(7,7,12,0.88);
+  z-index: 20; text-align: center; padding: 24px;
+}
+#overlay.hidden { display: none; }
+#overlay h1 { font-size: 24px; color: #ffd54f; margin-bottom: 12px; letter-spacing: 2px; }
+#overlay p { font-size: 14px; color: #9aa0b0; line-height: 1.7; max-width: 420px; margin-bottom: 8px; }
+#overlay .big { font-size: 30px; color: #69f0ae; margin: 10px 0; }
+#overlay button {
+  margin-top: 18px; padding: 12px 28px;
+  background: #ffd54f; color: #07070c;
+  border: none; border-radius: 8px;
+  font-size: 16px; font-family: monospace; font-weight: bold;
+  cursor: pointer; letter-spacing: 1px;
+}
+#overlay button:active { transform: scale(0.97); }
+.hint { font-size: 12px; color: #5a6072; margin-top: 6px; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="score">0</span>
+  <span id="level">1</span>
+  <span id="fused">0/5</span>
+  <span id="miss">✕0</span>
+</div>
+<div id="overlay">
+  <h1>ФАЗОВОЕ СЛИЯНИЕ</h1>
+  <p>На экране — N живых осцилляторов. Две из них — <b>сёстры</b>: та же форма (f, φ), но разная амплитуда.</p>
+  <p>Сёстры <b>пересекаются</b> по вертикали раз за раз. Тапни в момент слияния (± окно).</p>
+  <p class="hint">Не найди их глазами — <b>построй фазу</b> и предскажи, когда они сойдутся.</p>
+  <div class="big" id="ov-msg"></div>
+  <button id="btn">ИГРАТЬ</button>
+</div>
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const hud = {
+  score: document.getElementById('score'),
+  level: document.getElementById('level'),
+  fused: document.getElementById('fused'),
+  miss: document.getElementById('miss'),
+};
+const overlay = document.getElementById('overlay');
+const ovMsg = document.getElementById('ov-msg');
+const btn = document.getElementById('btn');
+
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- AUDIO ----------
+let audioCtx = null;
+function ac() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+function tone(freq, dur, gain, type) {
+  try {
+    const a = ac();
+    const o = a.createOscillator();
+    const g = a.createGain();
+    o.type = type || 'sine';
+    o.frequency.value = freq;
+    g.gain.value = 0;
+    g.gain.linearRampToValueAtTime(gain, a.currentTime + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(); o.stop(a.currentTime + dur + 0.02);
+  } catch (e) {}
+}
+const sfx = {
+  tap:    () => tone(660, 0.07, 0.12, 'square'),
+  fuse:   () => tone(820, 0.16, 0.16, 'sine'),
+  good:   (acc) => { tone(440 + acc * 500, 0.12, 0.14, 'triangle'); tone(660 + acc * 500, 0.1, 0.08, 'sine'); },
+  miss:   () => { tone(200, 0.12, 0.12, 'sawtooth'); tone(211, 0.12, 0.1, 'sawtooth'); },
+  round:  () => { [400,500,650,800].forEach((f,i)=>setTimeout(()=>tone(f,0.14,0.14,'triangle'), i*70)); },
+  over:   () => { tone(110, 0.45, 0.18, 'sine'); setTimeout(()=>tone(55,0.5,0.14,'sine'),120); },
+};
+
+// ---------- LEVELS ----------
+// npts: dots, fsis: freq split between sisters (ratio), ampR: amplitude ratio, win: tap window (s), masks: maskers on high levels
+const LEVELS = [
+  { npts: 8,  fsis: 1.00, ampR: 2.0, win: 0.25, masks: 0 },
+  { npts: 8,  fsis: 1.00, ampR: 2.0, win: 0.22, masks: 0 },
+  { npts: 10, fsis: 1.05, ampR: 1.7, win: 0.18, masks: 0 },
+  { npts: 10, fsis: 1.03, ampR: 1.7, win: 0.16, masks: 0 },
+  { npts: 12, fsis: 1.03, ampR: 1.5, win: 0.15, masks: 0 },
+  { npts: 12, fsis: 1.02, ampR: 1.5, win: 0.13, masks: 1 },
+  { npts: 14, fsis: 1.02, ampR: 1.5, win: 0.12, masks: 2 },
+  { npts: 14, fsis: 1.02, ampR: 1.5, win: 0.11, masks: 2 },
+];
+function lvl(i) { return LEVELS[Math.min(i, LEVELS.length - 1)]; }
+
+const FUSE_PER_ROUND = 5;
+const MAX_MISS = 3;
+
+// ---------- STATE ----------
+const S = {
+  running: false,
+  score: 0,
+  level: 0,
+  fused: 0,
+  miss: 0,
+  t: 0,                 // game time (s)
+  dots: [],
+  sisters: null,        // {i, j} indices
+  nextFuse: 0,          // next predicted intersection time
+  flash: 0,             // fusion flash timer
+  msg: '', msgT: 0,     // transient center message
+  shake: 0,
+};
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const TAU = Math.PI * 2;
+
+function ampFor(i, n) {
+  // vertical amplitude range (px), depends on canvas height
+  const maxA = Math.min(H * 0.30, 230);
+  return maxA * rnd(0.55, 0.95);
+}
+function freqFor() {
+  // cycles per second, slow enough to track
+  return rnd(0.22, 0.5);
+}
+
+function makeDots() {
+  const L = lvl(S.level);
+  const n = L.npts;
+  const dots = [];
+  for (let i = 0; i < n; i++) {
+    dots.push({
+      x: (i + 0.5) / n * W,
+      y0: H * 0.52,
+      A: ampFor(i, n),
+      f: freqFor(),
+      phi: rnd(0, TAU),
+      hue: rnd(190, 330),
+      isSis: false,
+    });
+  }
+  // pick two sisters; on regeneration keep a small phase offset so the
+  // next fusion lands ~0.6s out (predictable, not a reflex)
+  const i = Math.floor(rnd(0, n));
+  let j = Math.floor(rnd(0, n));
+  while (j === i) j = Math.floor(rnd(0, n));
+  const baseA = ampFor(0, n) * 0.7;
+  const f = freqFor();
+  let phi = rnd(0, TAU);
+  if (S.t > 0) {
+    phi = (phi + TAU * f * 0.6) % TAU;
+  }
+  dots[i].A = baseA; dots[i].f = f; dots[i].phi = phi; dots[i].isSis = true;
+  dots[j].A = baseA * L.ampR; dots[j].f = f * (1 + (L.fsis - 1) * (Math.random() < 0.5 ? 1 : 1)); dots[j].phi = phi; dots[j].isSis = true;
+  // maskers: near-same frequency as sisters, different phase — decoys
+  if (L.masks > 0) {
+    const used = new Set([i, j]);
+    for (let m = 0; m < L.masks; m++) {
+      let k;
+      do { k = Math.floor(rnd(0, n)); } while (used.has(k));
+      used.add(k);
+      dots[k].f = f * rnd(0.985, 1.015);
+      dots[k].phi = rnd(0, TAU);
+      dots[k].A = baseA * rnd(1.0, 1.6);
+    }
+  }
+  S.dots = dots;
+  S.sisters = { i, j };
+  predictNextFuse();
+}
+
+function yOf(d, t) { return d.y0 + d.A * Math.sin(TAU * d.f * t + d.phi); }
+
+// Next time the two sisters' y equal (sin equal). For equal f,phi: every half period.
+// Handle small f drift: brute-force scan forward from t for |dy| local min crossing.
+function predictNextFuse() {
+  const a = S.dots[S.sisters.i], b = S.dots[S.sisters.j];
+  const t0 = S.t;
+  // scan forward up to 4 seconds in 1ms steps for a crossing of dy=0
+  let prev = (a.y0 + a.A*Math.sin(TAU*a.f*t0+a.phi)) - (b.y0 + b.A*Math.sin(TAU*b.f*t0+b.phi));
+  let prevT = t0;
+  for (let k = 1; k <= 4000; k++) {
+    const tt = t0 + k * 0.001;
+    const dy = (a.y0 + a.A*Math.sin(TAU*a.f*tt+a.phi)) - (b.y0 + b.A*Math.sin(TAU*b.f*tt+b.phi));
+    if (prev * dy < 0) {
+      // linear interp
+      const tt2 = tt + 0.001;
+      const dy2 = (a.y0 + a.A*Math.sin(TAU*a.f*tt2+a.phi)) - (b.y0 + b.A*Math.sin(TAU*b.f*tt2+b.phi));
+      const frac = prev / (prev - dy2);
+      S.nextFuse = tt + frac * 0.001;
+      return;
+    }
+    prev = dy; prevT = tt;
+  }
+  // no crossing found (shouldn't happen): set to +2s
+  S.nextFuse = t0 + 2;
+}
+
+function startGame() {
+  S.running = true;
+  S.score = 0; S.level = 0; S.fused = 0; S.miss = 0; S.t = 0;
+  S.flash = 0; S.shake = 0; S.msg = ''; S.msgT = 0;
+  makeDots();
+  overlay.classList.add('hidden');
+  updateHud();
+}
+
+function updateHud() {
+  hud.score.textContent = S.score;
+  hud.level.textContent = 'ур.' + (S.level + 1);
+  hud.fused.textContent = S.fused + '/' + FUSE_PER_ROUND;
+  hud.miss.textContent = '✕' + S.miss;
+}
+
+function showOverlay(title, msg, btnLabel) {
+  S.running = false;
+  overlay.classList.remove('hidden');
+  document.querySelector('#overlay h1').textContent = title;
+  ovMsg.textContent = msg;
+  btn.textContent = btnLabel;
+}
+
+function endGame(win) {
+  S.running = false;
+  sfx.over();
+  showOverlay(win ? 'РАУНД' : 'ЗАВЕРШЕНО',
+    'Счёт: ' + S.score + '  ·  Уровень: ' + (S.level + 1),
+    'ЕЩЁ РАЗ');
+}
+
+function autoMiss() {
+  if (S.msgT > 0) return;
+  S.score = Math.max(0, S.score - 25);
+  S.miss++;
+  S.msg = 'ПУСТО −25';
+  S.msgT = 0.5;
+  sfx.miss();
+  if (S.miss >= MAX_MISS) { endGame(false); return; }
+  updateHud();
+}
+
+// ---------- INPUT ----------
+function tap() {
+  if (!S.running) return;
+  ac();
+  const L = lvl(S.level);
+  const a = S.dots[S.sisters.i], b = S.dots[S.sisters.j];
+  const dy = Math.abs(yOf(a, S.t) - yOf(b, S.t));
+  const dt = Math.abs(S.t - S.nextFuse);
+  // hit if within the predicted-fuse time window (spatial proximity is
+  // the visual tell, not a separate gate)
+  const inWindow = dt <= L.win;
+  if (inWindow) {
+    // accuracy: 1 at window edge -> 0 at center
+    const acc = 1 - (dt / L.win);
+    S.score += 100 + Math.round(acc * 30);
+    S.fused++;
+    S.flash = 0.4;
+    sfx.good(acc); sfx.fuse();
+    S.msg = acc > 0.7 ? 'ТОЧНО +' : acc > 0.3 ? 'ХОРОШО +' : 'ПОПАЛ +';
+    S.msgT = 0.5;
+    if (S.fused >= FUSE_PER_ROUND) {
+      S.level++;
+      S.fused = 0;
+      sfx.round();
+      S.msg = 'УРОВЕНЬ ' + (S.level + 1);
+      S.msgT = 0.9;
+      makeDots();
+    } else {
+      makeDots(); // regenerate sisters
+    }
+  } else {
+    S.score = Math.max(0, S.score - 50);
+    S.miss++;
+    S.shake = 0.3;
+    sfx.miss();
+    S.msg = 'МИМО −50';
+    S.msgT = 0.5;
+    if (S.miss >= MAX_MISS) {
+      endGame(false);
+      return;
+    }
+  }
+  updateHud();
+}
+
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); tap(); }, { passive: false });
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); tap(); }, { passive: false });
+btn.addEventListener('click', () => startGame());
+
+// ---------- LOOP ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (S.running) S.t += dt;
+
+  if (S.running) {
+    // A fusion whose window fully elapsed with no tap counts as an auto-miss
+    // ("empty beat"), then we re-predict for the next sisters.
+    if (S.t > S.nextFuse + lvl(S.level).win * 1.5) {
+      autoMiss();
+      if (S.running) predictNextFuse();
+    }
+  }
+  if (S.flash > 0) S.flash -= dt;
+  if (S.shake > 0) S.shake -= dt;
+  if (S.msgT > 0) S.msgT -= dt;
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  // bg gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0a0a14');
+  g.addColorStop(1, '#050509');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  if (S.shake > 0) {
+    ctx.save();
+    ctx.translate(rnd(-4,4) * (S.shake/0.3), rnd(-4,4) * (S.shake/0.3));
+  }
+
+  // faint vertical lanes
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  ctx.lineWidth = 1;
+  for (const d of S.dots) {
+    ctx.beginPath(); ctx.moveTo(d.x, H*0.15); ctx.lineTo(d.x, H*0.88); ctx.stroke();
+  }
+
+  // dots + trails
+  for (let idx = 0; idx < S.dots.length; idx++) {
+    const d = S.dots[idx];
+    const y = yOf(d, S.t);
+    // trail
+    ctx.beginPath();
+    for (let s = 0; s <= 12; s++) {
+      const tt = S.t - (12 - s) * 0.03;
+      const yy = yOf(d, tt);
+      if (s === 0) ctx.moveTo(d.x, yy); else ctx.lineTo(d.x, yy);
+    }
+    ctx.strokeStyle = 'hsla(' + d.hue + ',80%,60%,0.18)';
+    ctx.lineWidth = d.isSis ? 3 : 2;
+    ctx.stroke();
+    // dot
+    ctx.beginPath();
+    ctx.arc(d.x, y, d.isSis ? 7 : 5, 0, TAU);
+    ctx.fillStyle = d.isSis ? 'hsla(' + d.hue + ',90%,65%,1)' : 'hsla(' + d.hue + ',60%,55%,0.85)';
+    ctx.fill();
+  }
+
+  // fusion flash: glow at the intersection x (midpoint of sisters)
+  if (S.flash > 0) {
+    const a = S.dots[S.sisters.i], b = S.dots[S.sisters.j];
+    const mx = (a.x + b.x) / 2;
+    const my = (yOf(a, S.t) + yOf(b, S.t)) / 2;
+    const rad = (0.4 - S.flash) * 120 + 20;
+    const rg = ctx.createRadialGradient(mx, my, 0, mx, my, rad);
+    rg.addColorStop(0, 'rgba(105,240,174,' + (S.flash * 1.2) + ')');
+    rg.addColorStop(1, 'rgba(105,240,174,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(mx, my, rad, 0, TAU); ctx.fill();
+  }
+
+  // "proximity" pulse: as sisters near a fuse, a subtle ring
+  const L = lvl(S.level);
+  const a = S.dots[S.sisters.i], b = S.dots[S.sisters.j];
+  const dtf = Math.abs(S.t - S.nextFuse);
+  if (dtf < L.win * 1.5) {
+    const p = 1 - dtf / (L.win * 1.5);
+    const mx = (a.x + b.x) / 2;
+    const my = (yOf(a, S.t) + yOf(b, S.t)) / 2;
+    ctx.beginPath();
+    ctx.arc(mx, my, 12 + p * 26, 0, TAU);
+    ctx.strokeStyle = 'rgba(255,213,79,' + (0.25 + p * 0.5) + ')';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  if (S.shake > 0) ctx.restore();
+
+  // center message
+  if (S.msgT > 0 && S.msg) {
+    ctx.globalAlpha = Math.min(1, S.msgT * 2);
+    ctx.fillStyle = '#ffd54f';
+    ctx.font = 'bold 26px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(S.msg, W / 2, H * 0.3);
+    ctx.globalAlpha = 1;
+  }
+}
+
+requestAnimationFrame(loop);
+})();
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
