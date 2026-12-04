@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🌊 Flood-It</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌊</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#status { text-align:center; margin-bottom:8px; font-size:14px; color:var(--fg); }
+#score { text-align:center; font-size:18px; color:var(--acc); margin-bottom:8px; }
+#best { text-align:center; font-size:12px; color:#888; margin-bottom:8px; }
+.board { display:grid; grid-template-columns:repeat(14,1fr); grid-template-rows:repeat(14,1fr); width:100%; aspect-ratio:1; gap:1px; background:#0f0f1a; border-radius:8px; overflow:hidden; }
+.cell { width:100%; height:100%; }
+.colors { display:grid; grid-template-columns:repeat(6,1fr); gap:6px; margin-top:12px; }
+.color-btn { width:100%; aspect-ratio:1; border:2px solid var(--border); border-radius:6px; cursor:pointer; }
+.color-btn:active { transform:scale(0.9); }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🌊 Flood-It</h1>
+<div class="game">
+    <div id="score">Ходы: 0</div>
+    <div id="best">Рекорд: —</div>
+    <div id="status">Выбери цвет и тапай!</div>
+    <div class="board" id="board"></div>
+    <div class="colors" id="colors"></div>
+    <button class="btn" id="start">Новая игра</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const N = 14, COLORS = 6;
+const board = document.getElementById('board');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const statusEl = document.getElementById('status');
+const colorsEl = document.getElementById('colors');
+const startBtn = document.getElementById('start');
+
+const colorNames = ['#e74c3c','#3498db','#2ecc71','#f1c40f','#9b59b6','#e67e22'];
+let grid = [];
+let moves = 0;
+let running = false;
+let best = parseInt(localStorage.getItem('flood-best')||'0');
+bestEl.textContent = best > 0 ? 'Рекорд: '+best : 'Рекорд: —';
+
+function initGrid() {
+    grid = [];
+    for (let i=0; i<N*N; i++) grid.push(Math.floor(Math.random()*COLORS));
+}
+
+function render() {
+    board.innerHTML = '';
+    for (let i=0; i<N*N; i++) {
+        const c = document.createElement('div');
+        c.className = 'cell';
+        c.style.background = colorNames[grid[i]];
+        board.appendChild(c);
+    }
+}
+
+function renderColors() {
+    colorsEl.innerHTML = '';
+    for (let i=0; i<COLORS; i++) {
+        const b = document.createElement('div');
+        b.className = 'color-btn';
+        b.style.background = colorNames[i];
+        b.addEventListener('click', () => pickColor(i));
+        colorsEl.appendChild(b);
+    }
+}
+
+function floodFill(color) {
+    const start = grid[0];
+    if (start === color) return false;
+    const queue = [0];
+    const seen = new Set([0]);
+    while (queue.length) {
+        const i = queue.shift();
+        const r = Math.floor(i/N), c = i%N;
+        const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+        for (const [dr,dc] of dirs) {
+            const nr = r+dr, nc = c+dc;
+            if (nr>=0 && nr<N && nc>=0 && nc<N) {
+                const ni = nr*N+nc;
+                if (!seen.has(ni) && grid[ni] === start) {
+                    seen.add(ni);
+                    queue.push(ni);
+                }
+            }
+        }
+    }
+    for (const i of seen) grid[i] = color;
+    return true;
+}
+
+function isDone() {
+    for (let i=1; i<N*N; i++) if (grid[i] !== grid[0]) return false;
+    return true;
+}
+
+function pickColor(c) {
+    if (!running) return;
+    if (floodFill(c)) {
+        moves++;
+        scoreEl.textContent = 'Ходы: '+moves;
+        render();
+        if (isDone()) {
+            running = false;
+            statusEl.textContent = '🎉 Победа! '+moves+' ходов';
+            if (best === 0 || moves < best) {
+                best = moves;
+                localStorage.setItem('flood-best', best);
+                bestEl.textContent = 'Рекорд: '+best;
+            }
+        }
+    }
+}
+
+function start() {
+    initGrid();
+    moves = 0;
+    running = true;
+    scoreEl.textContent = 'Ходы: 0';
+    statusEl.textContent = 'Выбери цвет и тапай!';
+    render();
+    renderColors();
+}
+
+startBtn.addEventListener('click', start);
+start();
+</script>
+</body>
+</html>
