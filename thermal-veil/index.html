@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Термическая завеса</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #07080c;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #cfe8ff;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 14px;
+  pointer-events: none;
+  z-index: 10;
+}
+#hud span {
+  background: rgba(7,8,12,0.75);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+#hint {
+  position: fixed; bottom: 12px; left: 0; right: 0;
+  text-align: center;
+  font-size: 12px;
+  color: #5a7a99;
+  pointer-events: none;
+  z-index: 10;
+}
+#overlay {
+  position: fixed; inset: 0;
+  background: rgba(4,5,9,0.88);
+  display: flex; flex-direction: column;
+  justify-content: center; align-items: center;
+  gap: 14px;
+  z-index: 20;
+  text-align: center;
+  padding: 20px;
+}
+#overlay h1 { font-size: 22px; letter-spacing: 2px; color: #9fd4ff; }
+#overlay p { font-size: 13px; line-height: 1.6; color: #8aa8c4; max-width: 420px; }
+#overlay button {
+  margin-top: 10px;
+  background: #12233a;
+  color: #bfe4ff;
+  border: 1px solid #2a4a6e;
+  border-radius: 6px;
+  padding: 12px 28px;
+  font-family: monospace;
+  font-size: 16px;
+  letter-spacing: 1px;
+  cursor: pointer;
+}
+#overlay button:active { background: #1a3350; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="hScore">СЧЁТ 0</span>
+  <span id="hLevel">УР 1</span>
+  <span id="hSteps">ШАГИ 80</span>
+  <span id="hTime">90с</span>
+</div>
+<div id="hint">тап / свайп — шаг · по скорости призраков ищи холод</div>
+<div id="overlay">
+  <h1>ТЕРМИЧЕСКАЯ ЗАВЕСА</h1>
+  <p id="ovText">Поле температуры не видно. Призраки летят тем быстрее, где теплее.
+  Восстанови карту по их скорости и найди холодное сердце (T≈0).
+  Тап — шаг в сторону тапа, свайп — направление.</p>
+  <button id="ovBtn">СТАРТ</button>
+</div>
+<script>
+(() => {
+'use strict';
+
+// ---------- canvas ----------
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- perlin noise (2D, classic) ----------
+const perm = new Uint8Array(512);
+(function seedPerm(s) {
+  const p = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) p[i] = i;
+  let rng = s >>> 0;
+  const rnd = () => { rng = (rng * 1664525 + 1013904223) >>> 0; return rng / 4294967296; };
+  for (let i = 255; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = p[i]; p[i] = p[j]; p[j] = t; }
+  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+})(1337);
+
+function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+function lerp(a, b, t) { return a + t * (b - a); }
+function grad(h, x, y) {
+  switch (h & 7) {
+    case 0: return  x + y; case 1: return  x - y;
+    case 2: return -x + y; case 3: return -x - y;
+    case 4: return  x;     case 5: return -x;
+    case 6: return  y;     default: return -y;
+  }
+}
+function perlin2(x, y) {
+  const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+  const xf = x - Math.floor(x), yf = y - Math.floor(y);
+  const u = fade(xf), v = fade(yf);
+  const aa = perm[perm[X] + Y], ab = perm[perm[X] + Y + 1];
+  const ba = perm[perm[X + 1] + Y], bb = perm[perm[X + 1] + Y + 1];
+  return lerp(
+    lerp(grad(aa, xf, yf), grad(ba, xf - 1, yf), u),
+    lerp(grad(ab, xf, yf - 1), grad(bb, xf - 1, yf - 1), u),
+    v
+  );
+}
+
+// ---------- game state ----------
+const G = {
+  running: false,
+  level: 1,
+  score: 0,
+  stepsLeft: 80,
+  timeLeft: 90,
+  seed: 1,
+  tShift: 0,        // field drift offset
+  fieldMoving: false,
+  ghosts: [],
+  player: { x: 0, y: 0 },
+  heart: { x: 0, y: 0, t: 0 },
+  fakeHearts: [],
+  minT: 1,          // best (lowest) T seen by player
+  stepCount: 0,
+  over: false,
+};
+
+const FIELD_SCALE = 0.011;   // noise frequency in px
+const GHOST_COUNT_BASE = 15;
+
+function levelConfig(lv) {
+  const n = Math.min(25, GHOST_COUNT_BASE + Math.floor((lv - 1) * 1.2));
+  const trail = Math.max(6, 16 - lv);
+  const twoMin = lv >= 3;
+  const moving = lv >= 5;
+  const deaf = lv >= 7;
+  const steps = Math.max(50, 82 - lv * 3);
+  const time = lv >= 7 ? 60 : 90;
+  return { n, trail, twoMin, moving, deaf, steps, time };
+}
+
+// temperature field value at (x, y), in [0..1]
+function fieldT(x, y) {
+  let nx = x * FIELD_SCALE, ny = y * FIELD_SCALE;
+  if (G.fieldMoving) {
+    nx += G.tShift * 0.6;
+    ny -= G.tShift * 0.4;
+  }
+  let v = perlin2(nx, ny) * 0.5 + 0.5;      // [-1,1] -> [0,1]
+  v = Math.min(1, Math.max(0, v));
+  // carve the heart: pull T to 0 at heart location
+  const dH = Math.hypot(x - G.heart.x, y - G.heart.y);
+  v = v * (1 - Math.exp(-dH * dH / (2 * 70 * 70)));
+  // fake hearts: shallow dips (min 0.1), never below
+  for (const f of G.fakeHearts) {
+    const d = Math.hypot(x - f.x, y - f.y);
+    const dip = Math.exp(-d * d / (2 * 55 * 55));
+    v = v * (1 - dip) + 0.10 * dip;
+  }
+  return Math.max(0, Math.min(1, v));
+}
+
+function newLevel() {
+  const cfg = levelConfig(G.level);
+  G.seed = (G.seed * 16807 + 12345) % 2147483647;
+  G.tShift = 0;
+  G.fieldMoving = cfg.moving;
+  G.heart = {
+    x: 60 + Math.random() * (W - 120),
+    y: 100 + Math.random() * (H - 160),
+    t: 0,
+  };
+  G.fakeHearts = [];
+  if (cfg.twoMin) {
+    G.fakeHearts.push({
+      x: 60 + Math.random() * (W - 120),
+      y: 100 + Math.random() * (H - 160),
+    });
+  }
+  // spawn player away from heart
+  let px, py, tries = 0;
+  do {
+    px = 60 + Math.random() * (W - 120);
+    py = 100 + Math.random() * (H - 160);
+    tries++;
+  } while (Math.hypot(px - G.heart.x, py - G.heart.y) < Math.min(W, H) * 0.25 && tries < 50);
+  G.player = { x: px, y: py };
+
+  G.ghosts = [];
+  for (let i = 0; i < cfg.n; i++) {
+    G.ghosts.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vx: 0, vy: 0,
+      hist: [],          // trail of past positions
+      deafUntil: 0,
+    });
+  }
+  G.stepsLeft = cfg.steps;
+  G.timeLeft = cfg.time;
+  G.minT = 1;
+  G.stepCount = 0;
+  G.over = false;
+  updateHUD();
+}
+
+// ---------- audio ----------
+let AC = null;
+let ghostOscs = [];
+function initAudio() {
+  if (AC) return;
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; }
+}
+function blip(freq, dur, type = 'sine', gain = 0.15) {
+  if (!AC) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(gain, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(); o.stop(AC.currentTime + dur);
+}
+function deepHit() {
+  blip(50, 0.5, 'sine', 0.3);
+  setTimeout(() => blip(150, 0.3, 'sine', 0.15), 120);
+  setTimeout(() => blip(220, 0.3, 'sine', 0.12), 240);
+  setTimeout(() => blip(330, 0.4, 'sine', 0.12), 360);
+}
+function fakeHit() { blip(150, 0.2, 'square', 0.18); }
+function tickSound() { blip(800, 0.04, 'sine', 0.06); }
+function stepSound() { blip(300, 0.05, 'triangle', 0.12); }
+
+// per-ghost tone: pitch by local T, gain by proximity to player
+function updateGhostAudio() {
+  if (!AC || !G.running) return;
+  if (ghostOscs.length !== G.ghosts.length) {
+    ghostOscs.forEach(g => { try { g.osc.stop(); } catch (e) {} });
+    ghostOscs = G.ghosts.map(() => {
+      const osc = AC.createOscillator(), g = AC.createGain();
+      osc.type = 'sine'; g.gain.value = 0;
+      osc.connect(g); g.connect(AC.destination);
+      osc.start();
+      return { osc, g };
+    });
+  }
+  for (let i = 0; i < G.ghosts.length; i++) {
+    const gh = G.ghosts[i], go = ghostOscs[i];
+    const T = fieldT(gh.x, gh.y);
+    const d = Math.hypot(gh.x - G.player.x, gh.y - G.player.y);
+    const prox = Math.max(0, 1 - d / 160);
+    go.osc.frequency.value = 100 + T * 300;
+    go.g.gain.value = (gh.deafUntil > perfNow()) ? 0 : 0.035 * prox;
+  }
+}
+let _lastAudioUpdate = 0;
+
+function perfNow() { return performance.now(); }
+
+// ---------- movement ----------
+const STEP_PX = 34;
+function movePlayer(dx, dy) {
+  if (!G.running || G.over) return;
+  let nx = G.player.x + dx * STEP_PX;
+  let ny = G.player.y + dy * STEP_PX;
+  nx = Math.max(12, Math.min(W - 12, nx));
+  ny = Math.max(12, Math.min(H - 12, ny));
+  G.player.x = nx; G.player.y = ny;
+  G.stepsLeft--;
+  G.stepCount++;
+  stepSound();
+
+  const T = fieldT(nx, ny);
+  if (T < G.minT) G.minT = T;
+
+  // fake heart: reaching a fake dip
+  for (const f of G.fakeHearts) {
+    if (Math.hypot(nx - f.x, ny - f.y) < 18) {
+      fakeHit();
+    }
+  }
+  // win
+  if (T < 0.05 && Math.hypot(nx - G.heart.x, ny - G.heart.y) < 30) {
+    winLevel();
+    return;
+  }
+  if (G.stepsLeft <= 0 || G.timeLeft <= 0) {
+    loseLevel();
+  }
+  updateHUD();
+}
+
+function winLevel() {
+  G.over = true;
+  const gain = Math.min(50, 1 / Math.max(0.05, G.minT));
+  const score = Math.round(gain * (1 + G.stepsLeft / 10) * G.level);
+  G.score += score;
+  deepHit();
+  G.level++;
+  showOverlay(`ХОЛОДНОЕ СЕРДЦЕ!\n+${score} · ур ${G.level}`, `Призраков: ${levelConfig(G.level).n}${levelConfig(G.level).twoMin ? ' · 2 минимума' : ''}${levelConfig(G.level).moving ? ' · поле дрейфует' : ''}`, 'ДАЛЬШЕ');
+}
+
+function loseLevel() {
+  G.over = true;
+  blip(120, 0.4, 'sawtooth', 0.2);
+  showOverlay(G.stepsLeft <= 0 ? 'ШАГИ КОНЧИЛИСЬ' : 'ВРЕМЯ ВЫШЛО', `Счёт: ${G.score}`, 'ЕЩЁ РАЗ');
+}
+
+// ---------- overlay / hud ----------
+const overlay = document.getElementById('overlay');
+const ovText = document.getElementById('ovText');
+const ovBtn = document.getElementById('ovBtn');
+function showOverlay(title, sub, btn) {
+  document.querySelector('#overlay h1').textContent = title;
+  ovText.textContent = sub;
+  ovBtn.textContent = btn;
+  overlay.classList.remove('hidden');
+}
+function updateHUD() {
+  document.getElementById('hScore').textContent = 'СЧЁТ ' + G.score;
+  document.getElementById('hLevel').textContent = 'УР ' + G.level;
+  document.getElementById('hSteps').textContent = 'ШАГИ ' + G.stepsLeft;
+  document.getElementById('hTime').textContent = Math.ceil(G.timeLeft) + 'с';
+}
+
+ovBtn.addEventListener('click', () => {
+  initAudio();
+  if (AC && AC.state === 'suspended') AC.resume();
+  overlay.classList.add('hidden');
+  G.running = true;
+  newLevel();
+});
+
+// ---------- input: tap + swipe ----------
+let touchStart = null;
+canvas.addEventListener('touchstart', e => {
+  const t = e.touches[0];
+  touchStart = { x: t.clientX, y: t.clientY, t: performance.now() };
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchend', e => {
+  if (!touchStart) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - touchStart.x;
+  const dy = t.clientY - touchStart.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 24) {
+    // swipe: dominant axis
+    if (Math.abs(dx) > Math.abs(dy)) movePlayer(Math.sign(dx), 0);
+    else movePlayer(0, Math.sign(dy));
+  } else {
+    // tap: step toward tap point
+    const px = G.player.x, py = G.player.y;
+    const tx = t.clientX - px, ty = t.clientY - py;
+    if (Math.abs(tx) > Math.abs(ty)) movePlayer(Math.sign(tx) || 0, 0);
+    else movePlayer(0, Math.sign(ty) || 0);
+  }
+  touchStart = null;
+  e.preventDefault();
+}, { passive: false });
+
+canvas.addEventListener('mousedown', e => {
+  const px = G.player.x, py = G.player.y;
+  const tx = e.clientX - px, ty = e.clientY - py;
+  if (Math.abs(tx) > Math.abs(ty)) movePlayer(Math.sign(tx) || 0, 0);
+  else movePlayer(0, Math.sign(ty) || 0);
+});
+
+window.addEventListener('keydown', e => {
+  if (!G.running || G.over) return;
+  const k = e.key.toLowerCase();
+  if (k === 'arrowup' || k === 'w') movePlayer(0, -1);
+  else if (k === 'arrowdown' || k === 's') movePlayer(0, 1);
+  else if (k === 'arrowleft' || k === 'a') movePlayer(-1, 0);
+  else if (k === 'arrowright' || k === 'd') movePlayer(1, 0);
+});
+
+// ---------- simulation ----------
+let lastT = performance.now();
+let lastTimerSec = 99;
+
+function step(dt) {
+  const cfg = levelConfig(G.level);
+
+  // field drift
+  if (G.fieldMoving) G.tShift += dt * 0.02;
+
+  // timer
+  G.timeLeft -= dt;
+  const sec = Math.ceil(G.timeLeft);
+  if (sec !== lastTimerSec && sec <= 10 && sec > 0 && G.running) tickSound();
+  lastTimerSec = sec;
+
+  // deaf ghosts (level 7+): every 10s, 3 ghosts deaf for 5s
+  if (cfg.deaf && G.running) {
+    const phase = Math.floor(performance.now() / 10000) % 2;
+    if (phase === 1) {
+      // pick a deterministic subset
+      for (let i = 0; i < G.ghosts.length; i++) {
+        if (i % 3 === 0) G.ghosts[i].deafUntil = performance.now() + 5000;
+      }
+    }
+  }
+
+  // ghosts diffuse: v = T * random-walk amplitude
+  const amp = 55; // px/s at T=1
+  for (const gh of G.ghosts) {
+    const T = fieldT(gh.x, gh.y);
+    const speed = T * amp;
+    // brownian-ish: smooth noise-driven direction
+    const ang = perlin2(gh.x * 0.01 + G.seed * 0.001, gh.y * 0.01 + performance.now() * 0.0004) * Math.PI * 2
+              + perlin2(gh.x * 0.007, gh.y * 0.007 - performance.now() * 0.0003) * Math.PI;
+    const tvx = Math.cos(ang) * speed;
+    const tvy = Math.sin(ang) * speed;
+    // inertia smoothing
+    gh.vx += (tvx - gh.vx) * Math.min(1, dt * 2.5);
+    gh.vy += (tvy - gh.vy) * Math.min(1, dt * 2.5);
+    gh.x += gh.vx * dt;
+    gh.y += gh.vy * dt;
+    // wrap
+    if (gh.x < -10) gh.x = W + 10; if (gh.x > W + 10) gh.x = -10;
+    if (gh.y < -10) gh.y = H + 10; if (gh.y > H + 10) gh.y = -10;
+    // trail
+    gh.hist.push({ x: gh.x, y: gh.y });
+    if (gh.hist.length > cfg.trail) gh.hist.shift();
+  }
+
+  // ghost audio (throttled)
+  const now = perfNow();
+  if (now - _lastAudioUpdate > 200) {
+    updateGhostAudio();
+    _lastAudioUpdate = now;
+  }
+}
+
+// ---------- render ----------
+function render() {
+  ctx.fillStyle = '#07080c';
+  ctx.fillRect(0, 0, W, H);
+
+  const cfg = levelConfig(G.level);
+  const deaf = performance.now();
+
+  // ghosts
+  for (const gh of G.ghosts) {
+    const isDeaf = gh.deafUntil > deaf;
+    if (isDeaf) continue;
+    const T = fieldT(gh.x, gh.y);
+    const speed = Math.hypot(gh.vx, gh.vy);
+    // color: cold = blue, hot = orange
+    const r = Math.round(80 + T * 160);
+    const g = Math.round(140 + T * 60);
+    const b = Math.round(255 - T * 170);
+
+    // trail
+    if (gh.hist.length > 1) {
+      ctx.beginPath();
+      ctx.moveTo(gh.hist[0].x, gh.hist[0].y);
+      for (let i = 1; i < gh.hist.length; i++) ctx.lineTo(gh.hist[i].x, gh.hist[i].y);
+      ctx.strokeStyle = `rgba(${r},${g},${b},0.25)`;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    // body
+    ctx.beginPath();
+    ctx.arc(gh.x, gh.y, 3 + T * 3, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${r},${g},${b},${0.55 + T * 0.4})`;
+    ctx.fill();
+  }
+
+  // player: white ring with pulse
+  const p = G.player;
+  const T = fieldT(p.x, p.y);
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+  ctx.fillStyle = T < 0.2 ? '#9fd4ff' : '#ffffff';
+  ctx.fill();
+
+  // local T indicator (subtle)
+  ctx.font = '10px monospace';
+  ctx.fillStyle = 'rgba(160,190,220,0.5)';
+  ctx.fillText('T ' + T.toFixed(2), p.x + 12, p.y - 10);
+}
+
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  if (G.running && !G.over) {
+    step(dt);
+    // HUD time
+    const sec = Math.ceil(G.timeLeft);
+    if (sec !== lastTimerSec) updateHUD();
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
