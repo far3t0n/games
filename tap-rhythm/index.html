@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🎵 Tap Rhythm</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎵</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#ff2e88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; -webkit-tap-highlight-color:transparent; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:420px; width:100%; }
+#score { text-align:center; font-size:28px; color:var(--acc); font-weight:bold; }
+#combo { text-align:center; font-size:14px; color:#888; height:18px; }
+.board { position:relative; width:100%; aspect-ratio:1; background:#0f0f1a; border-radius:8px; overflow:hidden; cursor:pointer; touch-action:manipulation; }
+.lane-line { position:absolute; top:0; bottom:0; width:1px; background:rgba(255,255,255,0.05); }
+.hitline { position:absolute; left:0; right:0; bottom:14%; height:4px; background:var(--acc); box-shadow:0 0 12px var(--acc); border-radius:2px; }
+.hitzone { position:absolute; left:0; right:0; bottom:5%; height:22%; background:rgba(255,46,136,0.07); }
+.note { position:absolute; width:26%; left:37%; height:8%; border-radius:50%; background:#4dd0e1; box-shadow:0 0 10px rgba(77,208,225,0.7); transform:translateX(-50%); pointer-events:none; }
+.pop { position:absolute; width:26%; left:37%; height:8%; border-radius:50%; background:#fff; transform:translateX(-50%) scale(1.6); opacity:0; pointer-events:none; transition:opacity 0.25s; }
+.judge { position:absolute; left:0; right:0; bottom:40%; text-align:center; font-size:22px; font-weight:bold; pointer-events:none; opacity:0; }
+.judge.show { animation:judge 0.4s ease-out; }
+@keyframes judge { 0%{opacity:1; transform:translateY(0);} 100%{opacity:0; transform:translateY(-18px);} }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:active { transform:scale(0.98); }
+#hint { text-align:center; font-size:12px; color:#666; margin-top:8px; }
+</style>
+</head>
+<body>
+<h1>Tap Rhythm</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="combo"></div>
+    <div class="board" id="board">
+        <div class="hitzone"></div>
+        <div class="hitline"></div>
+        <div class="judge" id="judge"></div>
+    </div>
+    <button class="btn" id="start">Старт</button>
+    <div id="hint">Тап / пробел — когда нота в розовой зоне</div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const board = document.getElementById('board');
+const scoreEl = document.getElementById('score');
+const comboEl = document.getElementById('combo');
+const judgeEl = document.getElementById('judge');
+const startBtn = document.getElementById('start');
+
+const TRAVEL = 2500;      // ms from top to hit line
+const HIT_Y = 0.86;       // hit line y (fraction of board)
+const PERFECT = 0.05;     // ± fraction of board
+const GOOD = 0.11;
+const MISS = 0.18;
+const FIRST_NOTE = 1500;  // ms before first note
+const GAME_LEN = 45000;   // 45s song
+
+let notes = [];           // {t, state: 'live'|'hit'|'missed', el}
+let score = 0, combo = 0, maxCombo = 0, hits = 0, total = 0;
+let startTime = 0, raf = 0, running = false;
+
+// Generate a fixed-ish chart with some rhythm structure
+function makeChart() {
+    const chart = [];
+    let t = FIRST_NOTE;
+    let beat = 550;
+    while (t < GAME_LEN - 1000) {
+        chart.push(t);
+        // pattern: sometimes double-tap, sometimes rest
+        const r = Math.random();
+        if (r < 0.2) t += beat * 0.5;        // eighth note
+        else if (r < 0.35) t += beat * 1.5;  // rest gap
+        else t += beat;
+        // speed up over time
+        beat = Math.max(380, 550 - (t / GAME_LEN) * 180);
+    }
+    return chart;
+}
+
+function start() {
+    cancelAnimationFrame(raf);
+    notes.forEach(n => n.el.remove());
+    notes = [];
+    score = 0; combo = 0; maxCombo = 0; hits = 0;
+    const chart = makeChart();
+    total = chart.length;
+    notes = chart.map(t => {
+        const el = document.createElement('div');
+        el.className = 'note';
+        el.style.top = '-10%';
+        board.appendChild(el);
+        return { t, state: 'live', el };
+    });
+    startTime = performance.now();
+    running = true;
+    startBtn.textContent = 'Ещё раз';
+    scoreEl.textContent = '0';
+    comboEl.textContent = '';
+    tick();
+}
+
+function yFor(t, now) {
+    const age = now - (startTime + t);
+    return -0.1 + (age / TRAVEL) * (HIT_Y + 0.1);
+}
+
+function judge(tap) {
+    if (!running) return;
+    const now = performance.now();
+    // closest live note
+    let best = null, bestD = Infinity;
+    for (const n of notes) {
+        if (n.state !== 'live') continue;
+        const d = Math.abs(now - (startTime + n.t));
+        if (d < bestD) { bestD = d; best = n; }
+    }
+    if (!best) return;
+    const tolMs = GOOD * TRAVEL;
+    if (bestD > tolMs) return; // no note in reach — ignore tap
+    best.state = 'hit';
+    hits++;
+    const frac = bestD / TRAVEL;
+    let pts, label, color;
+    if (frac <= PERFECT) { pts = 100; label = 'PERFECT!'; color = '#ffe14d'; }
+    else if (frac <= GOOD * 0.6) { pts = 50; label = 'GREAT'; color = '#4dd0e1'; }
+    else { pts = 25; label = 'OK'; color = '#888'; }
+    combo++;
+    maxCombo = Math.max(maxCombo, combo);
+    score += pts + combo; // 1 pt per combo level
+    best.el.style.background = color;
+    best.el.style.transform = 'translateX(-50%) scale(1.5)';
+    best.el.style.opacity = '0';
+    setTimeout(() => best.el.remove(), 250);
+    judgeEl.textContent = label;
+    judgeEl.style.color = color;
+    judgeEl.classList.remove('show');
+    void judgeEl.offsetWidth;
+    judgeEl.classList.add('show');
+    comboEl.textContent = combo > 1 ? 'combo x' + combo : '';
+    scoreEl.textContent = score;
+}
+
+function tick() {
+    if (!running) return;
+    const now = performance.now();
+    for (const n of notes) {
+        if (n.state !== 'live') continue;
+        const y = yFor(n.t, now);
+        n.el.style.top = (y * 100) + '%';
+        if (y > HIT_Y + MISS) {
+            n.state = 'missed';
+            combo = 0;
+            comboEl.textContent = '';
+            n.el.style.opacity = '0.25';
+        }
+    }
+    if (now - startTime > GAME_LEN + 1500) return end();
+    raf = requestAnimationFrame(tick);
+}
+
+function end() {
+    running = false;
+    const acc = total ? Math.round(hits / total * 100) : 0;
+    const grade = acc >= 95 ? 'S' : acc >= 85 ? 'A' : acc >= 70 ? 'B' : acc >= 50 ? 'C' : 'D';
+    let best = 0;
+    try { best = parseInt(localStorage.getItem('taprhythm-best') || '0'); } catch(e) {}
+    if (score > best) { best = score; try { localStorage.setItem('taprhythm-best', String(best)); } catch(e) {} }
+    startBtn.textContent = 'Ещё раз';
+    scoreEl.textContent = score;
+    comboEl.textContent = grade + ' • точность ' + acc + '% • max combo ' + maxCombo + ' • рекорд ' + best;
+    cancelAnimationFrame(raf);
+}
+
+startBtn.addEventListener('click', e => { e.stopPropagation(); start(); });
+board.addEventListener('pointerdown', e => { e.preventDefault(); judge(); });
+document.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); if (!running && e.code === 'Space') start(); else judge(); }
+});
+</script>
+</body>
+</html>

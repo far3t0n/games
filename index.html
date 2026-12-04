@@ -32,20 +32,19 @@ h1 { font-size:22px; margin:0 0 4px; color:var(--acc); }
   <h1>Games</h1>
   <p class="sub">Маленькие веб-игры. CSS+SVG, vanilla JS, локально.</p>
   <input type="text" class="search" id="search" placeholder="Поиск...">
-  <div class="count" id="count">  <a class="card" href="bubble-tap/"><h3>Bubble Tap</h3><p>Тапай пузыри, они лопаются, счёт комбо</p></a>
-</div>
-  <div id="games">  <a class="card" href="bubble-tap/"><h3>Bubble Tap</h3><p>Тапай пузыри, они лопаются, счёт комбо</p></a>
-</div>
-  <a class="card" href="bubble-tap/"><h3>Bubble Tap</h3><p>Тапай пузыри, они лопаются, счёт комбо</p></a>
+  <div class="count" id="count"></div>
+  <div id="games"></div>
 </div>
 <button class="btt" onclick="window.scrollTo({top:0,behavior:'smooth'})">↑</button>
 <script>
 const games = [
   { name:"2048", href:"2048/", desc:"Игра", cat:"puzzles" },
   { name:"🧱 Breakout", href:"breakout/", desc:"Игра", cat:"arcades" },
+  { name:"🫧 Bubble Tap", href:"bubble-tap/", desc:"Игра", cat:"misc" },
   { name:"🎯 Catch", href:"catch/", desc:"Игра", cat:"misc" },
   { name:"🎨 Color Match", href:"color-match/", desc:"Игра", cat:"misc" },
   { name:"🛡️ Dodger", href:"dodger/", desc:"Игра", cat:"misc" },
+  { name:"🐦 Flappy (Svelte)", href:"flappy-svelte/", desc:"Игра", cat:"misc" },
   { name:"🪙 Flip Coins", href:"flip/", desc:"Игра", cat:"misc" },
   { name:"🌊 Flood-It", href:"flood/", desc:"Игра", cat:"misc" },
   { name:"⚡ Light Speed", href:"light-speed/", desc:"Игра", cat:"misc" },
@@ -58,6 +57,7 @@ const games = [
   { name:"🐍 Snake", href:"snake/", desc:"Игра", cat:"arcades" },
   { name:"🏗️ Stack Tower", href:"stack/", desc:"Игра", cat:"misc" },
   { name:"🏓 Tap Pong", href:"tap-pong/", desc:"Игра", cat:"arcades" },
+  { name:"🎵 Tap Rhythm", href:"tap-rhythm/", desc:"Игра", cat:"misc" },
   { name:"⚡ Tap Speed", href:"tapspeed/", desc:"Игра", cat:"misc" },
   { name:"🔨 Whack", href:"whack/", desc:"Игра", cat:"misc" },
 ];
@@ -83,8 +83,7 @@ function render(filter) {
         
         const div = document.createElement('div');
         div.className = 'cat';
-        div.innerHTML = `<h2>${cats[cat]}</h2><div class="grid">  <a class="card" href="bubble-tap/"><h3>Bubble Tap</h3><p>Тапай пузыри, они лопаются, счёт комбо</p></a>
-</div>`;
+        div.innerHTML = `<h2>${cats[cat]}</h2><div class="grid"></div>`;
         const grid = div.querySelector('.grid');
         
         items.forEach(g => {
