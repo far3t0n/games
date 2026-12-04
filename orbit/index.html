@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🪐 Orbit</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100%22><text y=%22.9em%22 font-size=%2290%22>🪐</text></svg>">
+<style>
+:root { --bg:#0a0a12; --fg:#e0e0e8; --acc:#00ffcc; --card:#12121f; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; overflow:hidden; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); letter-spacing:1px; }
+.game { background:var(--card); border:2px solid var(--border); border-radius:14px; padding:12px; max-width:420px; width:100%; }
+#score { text-align:center; font-size:22px; color:var(--acc); margin-bottom:4px; font-variant-numeric:tabular-nums; }
+#best { text-align:center; font-size:12px; color:#6a7; margin-bottom:6px; }
+#status { text-align:center; margin-bottom:6px; font-size:14px; color:var(--fg); min-height:18px; }
+#wrap { position:relative; width:100%; aspect-ratio:1; background:#08080f; border-radius:10px; overflow:hidden; cursor:pointer; }
+canvas { display:block; width:100%; height:100%; }
+.btn { display:block; width:100%; padding:14px; margin-top:10px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.88; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🪐 Orbit</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best"></div>
+    <div id="status">Тапай — переключай орбиту. Избегай лучей!</div>
+    <div id="wrap"><canvas id="cv"></canvas></div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+
+const RINGS = 4;          // количество орбит
+const RING_GAP = 0.22;    // зазор между орбитами (доля радиуса)
+const DOT_R = 0.035;      // радиус точки (доля)
+const RAY_W = 0.05;       // ширина луча (доля)
+
+let dpr, W, H, cx, cy, R;
+let rings = [];           // радиусы орбит
+let player = { ring: 1, angle: 0, angVel: 1.2 };
+let rays = [];            // {angle, angVel, len(ring count)}
+let score = 0;
+let best = +(localStorage.getItem('orbit-best') || 0);
+let running = false, dead = false;
+let t = 0;
+let scoreAcc = 0;
+let shake = 0;
+
+function resize() {
+    dpr = window.devicePixelRatio || 1;
+    const rect = cv.parentElement.getBoundingClientRect();
+    cv.width = rect.width * dpr;
+    cv.height = rect.height * dpr;
+    W = cv.width; H = cv.height;
+    cx = W / 2; cy = H / 2;
+    R = Math.min(W, H) * 0.44;
+    rings = [];
+    const inner = 0.28, outer = 1.0;
+    for (let i = 0; i < RINGS; i++) {
+        rings.push(R * (inner + (outer - inner) * (i / (RINGS - 1))));
+    }
+}
+window.addEventListener('resize', resize);
+resize();
+
+function spawnRay() {
+    const count = Math.min(1 + Math.floor(t / 8), 4);
+    for (let i = 0; i < count; i++) {
+        rays.push({
+            angle: Math.random() * Math.PI * 2,
+            angVel: (0.3 + Math.random() * 0.5) * (Math.random() < 0.5 ? -1 : 1) * (1 + t * 0.008),
+            inner: Math.floor(Math.random() * RINGS),   // от какого кольца начинается
+            span: 1 + Math.floor(Math.random() * Math.min(2, RINGS - 1)), // через сколько колец
+        });
+    }
+}
+
+let spawnTimer = 0;
+
+function reset() {
+    player = { ring: 1, angle: 0, angVel: 1.2 };
+    rays = [];
+    score = 0;
+    scoreAcc = 0;
+    t = 0;
+    dead = false;
+    spawnTimer = 0;
+    updateScore();
+    bestEl.textContent = 'Рекорд: ' + best;
+}
+
+function updateScore() {
+    scoreEl.textContent = score;
+}
+
+function switchRing() {
+    if (!running || dead) return;
+    player.ring = (player.ring + 1) % RINGS;
+}
+
+// controls
+startBtn.addEventListener('click', () => {
+    reset();
+    running = true;
+    startBtn.textContent = 'Заново';
+    statusEl.textContent = 'Тап — следующее кольцо ⤴';
+});
+cv.addEventListener('pointerdown', (e) => { e.preventDefault(); switchRing(); });
+document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+        e.preventDefault();
+        if (!running) startBtn.click(); else switchRing();
+    }
+});
+
+function die() {
+    dead = true;
+    running = false;
+    shake = 12;
+    if (score > best) {
+        best = score;
+        localStorage.setItem('orbit-best', best);
+    }
+    statusEl.textContent = '💥 Разбит! Счёт: ' + score + ' — тапни Старт';
+    startBtn.textContent = 'Заново';
+    bestEl.textContent = 'Рекорд: ' + best;
+}
+
+function update(dt) {
+    if (!running) return;
+    t += dt;
+    scoreAcc += dt * 10;
+    score = Math.floor(scoreAcc);
+    updateScore();
+
+    player.angle += player.angVel * dt;
+    if (player.angle > Math.PI * 2) player.angle -= Math.PI * 2;
+
+    // spawn rays
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+        spawnRay();
+        spawnTimer = Math.max(0.5, 2.2 - t * 0.02);
+    }
+
+    // move rays
+    for (const r of rays) r.angle += r.angVel * dt;
+
+    // collision: ray occupies angle band [angle, angle+RAY_W] on rings [inner, inner+span)
+    const pr = player.ring;
+    for (const r of rays) {
+        if (pr < r.inner || pr >= r.inner + r.span) continue;
+        let da = (r.angle - player.angle) % (Math.PI * 2);
+        if (da < 0) da += Math.PI * 2;
+        const band = RAY_W + DOT_R * 2;
+        if (da < band || da > Math.PI * 2 - band) { die(); break; }
+    }
+}
+
+function draw() {
+    ctx.save();
+    if (shake > 0) {
+        ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+        shake *= 0.85;
+        if (shake < 0.5) shake = 0;
+    }
+    ctx.fillStyle = '#08080f';
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+
+    // rings
+    for (let i = 0; i < RINGS; i++) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, rings[i], 0, Math.PI * 2);
+        ctx.strokeStyle = i === player.ring && running ? 'rgba(0,255,204,0.35)' : 'rgba(120,130,180,0.18)';
+        ctx.lineWidth = i === player.ring && running ? 3 : 1.5;
+        ctx.stroke();
+    }
+
+    // center glow
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.22);
+    g.addColorStop(0, 'rgba(0,255,204,0.12)');
+    g.addColorStop(1, 'rgba(0,255,204,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(cx, cy, R * 0.22, 0, Math.PI * 2); ctx.fill();
+
+    // rays
+    for (const r of rays) {
+        const r0 = rings[r.inner] * 0.96;
+        const r1 = rings[Math.min(r.inner + r.span - 1, RINGS - 1)] * 1.04;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(r.angle) * r0, cy + Math.sin(r.angle) * r0);
+        ctx.lineTo(cx + Math.cos(r.angle) * r1, cy + Math.sin(r.angle) * r1);
+        ctx.strokeStyle = 'rgba(255,60,90,0.85)';
+        ctx.lineWidth = RAY_W * R * 0.6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        // glow tip
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(r.angle) * r1, cy + Math.sin(r.angle) * r1, RAY_W * R * 0.5, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,60,90,0.25)';
+        ctx.fill();
+    }
+
+    // player
+    const px = cx + Math.cos(player.angle) * rings[player.ring];
+    const py = cy + Math.sin(player.angle) * rings[player.ring];
+    ctx.beginPath();
+    ctx.arc(px, py, DOT_R * R, 0, Math.PI * 2);
+    ctx.fillStyle = '#00ffcc';
+    ctx.shadowColor = '#00ffcc';
+    ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+}
+
+let last = performance.now();
+function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
