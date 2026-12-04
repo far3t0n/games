@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Glass Tune — Стеклянная нота</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body {
+    height:100%; overflow:hidden;
+    background:#070912; color:#dce4f5;
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none;
+  }
+  #wrap { position:relative; width:100vw; height:100vh; display:flex; flex-direction:column; align-items:center; }
+  #hud {
+    position:absolute; top:0; left:0; right:0; padding:10px 12px;
+    display:flex; justify-content:space-between; align-items:center; z-index:10;
+    font-size:14px; pointer-events:none; flex-wrap:wrap; gap:6px;
+  }
+  .hud-item {
+    background:rgba(7,9,18,0.78); border:1px solid rgba(120,150,220,0.3);
+    border-radius:8px; padding:5px 10px; font-variant-numeric:tabular-nums;
+  }
+  .val { color:#7ec8ff; font-weight:600; }
+  #lvl { color:#c8b8ff; }
+  #score { color:#8ff0c8; }
+  #res { color:#ffd27e; }
+  #canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #overlay {
+    position:absolute; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; z-index:20;
+    background:rgba(7,9,18,0.9); text-align:center; padding:20px;
+  }
+  #overlay.hidden { display:none; }
+  #overlay h1 { font-size:30px; margin-bottom:8px; color:#9fd8ff; letter-spacing:1px; }
+  #overlay .sub { font-size:15px; color:#8a96b8; max-width:520px; line-height:1.5; margin-bottom:18px; }
+  #overlay .how { font-size:13px; color:#6a7494; max-width:480px; line-height:1.55; margin-bottom:22px; }
+  #start {
+    background:linear-gradient(135deg,#2a4a7a,#1a2a4a); color:#cfe8ff;
+    border:1px solid rgba(120,160,240,0.5); border-radius:12px;
+    padding:14px 34px; font-size:18px; font-weight:600; cursor:pointer;
+    box-shadow:0 0 24px rgba(80,140,240,0.25);
+  }
+  #start:active { transform:scale(0.97); }
+  #msg {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    font-size:26px; font-weight:700; color:#8ff0c8; z-index:15;
+    text-shadow:0 0 18px rgba(143,240,200,0.6); pointer-events:none;
+    opacity:0; transition:opacity 0.3s;
+  }
+  #msg.show { opacity:1; }
+  #mute {
+    position:absolute; top:10px; right:12px; z-index:11;
+    background:rgba(7,9,18,0.6); border:1px solid rgba(120,150,220,0.3);
+    border-radius:8px; padding:5px 9px; font-size:13px; color:#8a96b8;
+    cursor:pointer; pointer-events:auto;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <span class="hud-item">Ур. <span class="val" id="lvl">1</span></span>
+    <span class="hud-item">Счёт <span class="val" id="score">0</span></span>
+    <span class="hud-item">Резон. <span class="val" id="res">0</span>/5</span>
+    <span class="hud-item">Время <span class="val" id="time">90</span></span>
+  </div>
+  <button id="mute">🔊</button>
+  <canvas id="canvas"></canvas>
+  <div id="msg"></div>
+  <div id="overlay">
+    <h1>Стеклянная нота</h1>
+    <div class="sub">N мембран гудят полосовым шумом. У каждой — своя <b>неуслышимая</b> цель. Свайп вверх/вниз по мембране поворачивает её частоту (с инерцией). Доведи мембрану в резонанс со своей целью — шум схлопнется в чистый тон.</div>
+    <div class="how">Свайп вверх — поднять частоту, вниз — опустить. В резонансе (тонкая полоска) мембрана «звенит» — +100. Удержи >1с — заморозка +50. На ур.4+ цели переставляются. На ур.6+ — пара биений: две мембраны должны совпасть вместе.</div>
+    <button id="start">▶ Играть</button>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hudLvl = document.getElementById('lvl');
+  const hudScore = document.getElementById('score');
+  const hudRes = document.getElementById('res');
+  const hudTime = document.getElementById('time');
+  const overlay = document.getElementById('overlay');
+  const startBtn = document.getElementById('start');
+  const msgEl = document.getElementById('msg');
+  const muteBtn = document.getElementById('mute');
+
+  let W, H, dpr;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ===== AUDIO =====
+  let actx = null, noiseBuf = null, muted = false;
+  function initAudio() {
+    if (actx) return;
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    // white noise buffer (2s loop)
+    const len = actx.sampleRate * 2;
+    noiseBuf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  }
+  function makeNoiseSource() {
+    const s = actx.createBufferSource();
+    s.buffer = noiseBuf; s.loop = true;
+    return s;
+  }
+  // ===== MEMBRANE =====
+  const FMIN = 220, FMAX = 880; // Hz range
+  function clampF(f) { return Math.max(FMIN, Math.min(FMAX, f)); }
+  function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+
+  class Membrane {
+    constructor(i, n, level) {
+      this.i = i;
+      this.f = FMIN + (FMAX - FMIN) * (0.2 + 0.6 * Math.random());
+      this.fv = 0; // velocity
+      this.target = 0;
+      this.resonant = false;
+      this.frozen = false;
+      this.resTime = 0; // time in resonance
+      this.frozenTime = 0;
+      this.drain = 0;
+      // audio chain
+      this.noiseSrc = makeNoiseSource();
+      this.biquad = actx.createBiquadFilter();
+      this.biquad.type = 'bandpass';
+      this.gain = actx.createGain();
+      this.gain.gain.value = 0.0;
+      this.toneOsc = actx.createOscillator();
+      this.toneOsc.type = 'sine';
+      this.toneGain = actx.createGain();
+      this.toneGain.gain.value = 0.0;
+      this.noiseSrc.connect(this.biquad);
+      this.biquad.connect(this.gain);
+      this.gain.connect(actx.destination);
+      this.toneOsc.connect(this.toneGain);
+      this.toneGain.connect(actx.destination);
+      this.noiseSrc.start();
+      this.toneOsc.start();
+      this.updateAudio(1);
+    }
+    setTarget(t) { this.target = t; this.resonant = false; this.frozen = false; this.resTime = 0; }
+    update(dt, level, windowPct, driftPctPerS) {
+      // drift
+      this.fv += (Math.random() * 2 - 1) * driftPctPerS * (FMAX - FMIN) * 0.001 * dt * 60;
+      // friction (inertia decay)
+      this.fv *= Math.pow(0.97, dt * 60);
+      this.f = clampF(this.f + this.fv);
+      this.biquad.frequency.value = this.f;
+      const dPct = Math.abs(this.f - this.target) / this.target;
+      const inRes = dPct < windowPct / 100 && !this.frozen;
+      if (inRes) {
+        this.resTime += dt;
+        if (!this.resonant) { this.resonant = true; onResonance(this); }
+        if (this.resTime > 1.0 && !this.frozen) { this.frozen = true; onFreeze(this); }
+        this.frozenTime = this.resTime;
+      } else {
+        if (this.resonant && !this.frozen) { /* keep resonant until leaves window */ }
+        this.resonant = dPct < windowPct / 100;
+        this.resTime = this.resonant ? this.resTime : 0;
+        if (this.frozen && dPct > windowPct / 100 * 1.5) { this.frozen = false; }
+      }
+      if (!this.resonant && !this.frozen) this.drain += dt;
+      else this.drain = 0;
+      this.updateAudio(dt);
+    }
+    updateAudio(dt) {
+      const dPct = Math.abs(this.f - this.target) / this.target;
+      // noise gain: high when far, collapses to 0 near target
+      const prox = clamp01(1 - dPct / 0.08); // 0..1, 1 at target
+      const noiseTarget = 0.05 * (1 - prox);
+      const toneTarget = this.resonant || this.frozen ? 0.06 : 0.0;
+      const g = 0.15;
+      this.gain.gain.value += (noiseTarget - this.gain.gain.value) * g;
+      this.toneOsc.frequency.value = this.target;
+      this.toneGain.gain.value += (toneTarget - this.toneGain.gain.value) * g;
+    }
+    dispose() {
+      try { this.noiseSrc.stop(); this.toneOsc.stop(); } catch(e){}
+    }
+  }
+
+  // ===== GAME STATE =====
+  let membranes = [];
+  let level = 1, score = 0, resCount = 0, timeLeft = 90;
+  let running = false, lastT = 0, rafId = null;
+  let beatPair = null; // [i,j] for level 6+
+  let shuffleTimer = 0, shuffleInterval = 10;
+
+  function levelConfig(lv) {
+    const N = 6 + Math.min(3, Math.floor((lv - 1) / 3));
+    const Q = 12 + Math.min(8, lv);
+    const winPct = Math.max(1, 3 - lv * 0.25);
+    const drift = lv >= 7 ? 1.0 : 0.5; // %/s
+    const shuf = lv >= 4 ? (lv >= 7 ? 8 : (lv >= 5 ? 10 : 12)) : 0;
+    const beat = lv >= 6;
+    return { N, Q, winPct, drift, shuf, beat };
+  }
+
+  function buildMembranes() {
+    const cfg = levelConfig(level);
+    const N = cfg.N;
+    for (const m of membranes) m.dispose();
+    membranes = [];
+    for (let i = 0; i < N; i++) {
+      const m = new Membrane(i, N, level);
+      // target in range, away from current f
+      m.target = FMIN + (FMAX - FMIN) * (0.15 + 0.7 * Math.random());
+      membranes.push(m);
+    }
+    beatPair = cfg.beat ? [0, 1] : null;
+    shuffleInterval = cfg.shuf;
+    shuffleTimer = cfg.shuf;
+    resCount = 0;
+  }
+
+  function onResonance(m) {
+    score += 100;
+    resCount++;
+    showMsg('♪ резонанс +100');
+    sndResonance(m.target);
+    updateHud();
+  }
+  function onFreeze(m) {
+    score += 50;
+    showMsg('❄ заморозка +50');
+    sndFreeze(m.target);
+    updateHud();
+  }
+
+  function showMsg(t) {
+    msgEl.textContent = t;
+    msgEl.classList.add('show');
+    clearTimeout(msgEl._t);
+    msgEl._t = setTimeout(() => msgEl.classList.remove('show'), 900);
+  }
+  function updateHud() {
+    hudLvl.textContent = level;
+    hudScore.textContent = score;
+    hudRes.textContent = resCount + '/5';
+    hudTime.textContent = Math.max(0, Math.ceil(timeLeft));
+  }
+
+  // ===== SFX =====
+  function sndResonance(f) {
+    if (muted || !actx) return;
+    const o = actx.createOscillator(); o.type = 'sine'; o.frequency.value = f;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.0001, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.12, actx.currentTime + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + 0.5);
+    o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + 0.55);
+  }
+  function sndFreeze(f) {
+    if (muted || !actx) return;
+    [f, f * 2].forEach((fr, i) => {
+      const o = actx.createOscillator(); o.type = 'sine'; o.frequency.value = fr;
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.0001, actx.currentTime + i * 0.03);
+      g.gain.exponentialRampToValueAtTime(0.09, actx.currentTime + i * 0.03 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + i * 0.03 + 0.35);
+      o.connect(g); g.connect(actx.destination);
+      o.start(actx.currentTime + i * 0.03); o.stop(actx.currentTime + i * 0.03 + 0.4);
+    });
+  }
+  function sndSwipe(strength) {
+    if (muted || !actx) return;
+    const s = makeNoiseSource();
+    const f = actx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 2000;
+    const g = actx.createGain();
+    g.gain.value = Math.min(0.06, 0.01 + strength * 0.05);
+    s.connect(f); f.connect(g); g.connect(actx.destination);
+    s.start(); s.stop(actx.currentTime + 0.06);
+  }
+  function sndShuffle() {
+    if (muted || !actx) return;
+    const o = actx.createOscillator(); o.type = 'square'; o.frequency.value = 1200;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.06, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + 0.04);
+    o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + 0.05);
+  }
+  function sndGameOver() {
+    if (muted || !actx) return;
+    const s = makeNoiseSource();
+    const f = actx.createBiquadFilter(); f.type = 'lowpass';
+    f.frequency.setValueAtTime(2000, actx.currentTime);
+    f.frequency.exponentialRampToValueAtTime(100, actx.currentTime + 0.6);
+    const g = actx.createGain(); g.gain.value = 0.08;
+    s.connect(f); f.connect(g); g.connect(actx.destination);
+    s.start(); s.stop(actx.currentTime + 0.7);
+  }
+
+  // ===== BEAT CHECK =====
+  function checkBeat() {
+    if (!beatPair) return;
+    const [a, b] = beatPair;
+    const ma = membranes[a], mb = membranes[b];
+    if (ma.resonant && mb.resonant) {
+      // both resonant -> beat cleared
+      const dPct = Math.abs(ma.target - mb.target) / ma.target;
+      if (dPct < 0.03 && !ma._beatDone) {
+        ma._beatDone = true; mb._beatDone = true;
+        score += 150;
+        showMsg('∿ биения +150');
+        sndFreeze((ma.target + mb.target) / 2);
+        updateHud();
+      }
+    } else {
+      ma._beatDone = false; mb._beatDone = false;
+    }
+  }
+
+  // ===== SHUFFLE =====
+  function shuffleTargets() {
+    const cfg = levelConfig(level);
+    const nPairs = level >= 7 ? 3 : 2;
+    for (let p = 0; p < nPairs; p++) {
+      const i = Math.floor(Math.random() * membranes.length);
+      let j = Math.floor(Math.random() * membranes.length);
+      if (j === i) j = (j + 1) % membranes.length;
+      const t = membranes[i].target;
+      membranes[i].target = membranes[j].target;
+      membranes[j].target = t;
+      membranes[i].resonant = false; membranes[i].frozen = false;
+      membranes[j].resonant = false; membranes[j].frozen = false;
+      membranes[i].resTime = 0; membranes[j].resTime = 0;
+    }
+    sndShuffle();
+    showMsg('⇄ цели переставлены');
+  }
+
+  // ===== RENDER =====
+  function membranePos(m) {
+    const n = membranes.length;
+    const cols = n <= 6 ? n : Math.ceil(n / 2);
+    const rows = Math.ceil(n / cols);
+    const cw = W / cols, ch = (H - 60) / rows;
+    const c = m.i % cols, r = Math.floor(m.i / cols);
+    return { x: cw * (c + 0.5), y: 60 + ch * (r + 0.5), r: Math.min(cw, ch) * 0.32 };
+  }
+  function fToBarY(f) {
+    const t = (f - FMIN) / (FMAX - FMIN);
+    return 1 - t; // top = high f
+  }
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+    // bg gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, '#0a0e1e');
+    grad.addColorStop(1, '#06080f');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    const cfg = levelConfig(level);
+    for (const m of membranes) {
+      const p = membranePos(m);
+      const dPct = Math.abs(m.f - m.target) / m.target;
+      const prox = clamp01(1 - dPct / 0.08);
+      // halo
+      const haloR = p.r * (1 + prox * 0.9);
+      const hg = ctx.createRadialGradient(p.x, p.y, p.r * 0.3, p.x, p.y, haloR);
+      const hue = 200 + prox * 60;
+      hg.addColorStop(0, `hsla(${hue},80%,${40 + prox * 30}%,${0.25 + prox * 0.5})`);
+      hg.addColorStop(1, 'hsla(200,80%,40%,0)');
+      ctx.fillStyle = hg;
+      ctx.beginPath(); ctx.arc(p.x, p.y, haloR, 0, Math.PI * 2); ctx.fill();
+      // membrane disc
+      ctx.fillStyle = m.frozen ? 'hsla(180,90%,75%,0.9)' : `hsla(210,50%,${25 + prox * 35}%,0.95)`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = m.resonant ? 'hsla(160,90%,70%,0.9)' : 'hsla(210,60%,60%,0.5)';
+      ctx.lineWidth = m.resonant ? 3 : 1.5;
+      ctx.stroke();
+      // frequency bar (left side of disc)
+      const barX = p.x - p.r - 10, barH = p.r * 1.4;
+      ctx.strokeStyle = 'rgba(120,150,220,0.4)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(barX, p.y - barH / 2, 6, barH);
+      // current f marker
+      const fy = p.y - barH / 2 + fToBarY(m.f) * barH;
+      ctx.fillStyle = '#7ec8ff';
+      ctx.fillRect(barX - 2, fy - 2, 10, 4);
+      // target marker (hidden — invisible target! show only a faint tick)
+      // (we do NOT show target position — it's invisible)
+      // f label
+      ctx.fillStyle = 'rgba(200,210,240,0.7)';
+      ctx.font = '11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(Math.round(m.f) + 'Hz', p.x, p.y + p.r + 14);
+      // frozen icon
+      if (m.frozen) {
+        ctx.fillStyle = 'hsla(180,90%,80%,0.9)';
+        ctx.font = '16px sans-serif';
+        ctx.fillText('❄', p.x, p.y - p.r - 6);
+      }
+    }
+    // beat pair indicator
+    if (beatPair) {
+      const a = membranePos(membranes[beatPair[0]]);
+      const b = membranePos(membranes[beatPair[1]]);
+      ctx.strokeStyle = 'hsla(50,90%,60%,0.5)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'hsla(50,90%,70%,0.8)';
+      ctx.font = '12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('биения', (a.x + b.x) / 2, (a.y + b.y) / 2 - 8);
+    }
+  }
+
+  // ===== INPUT =====
+  let dragM = null, dragStartY = 0, dragStartF = 0;
+  function pickMembrane(x, y) {
+    for (const m of membranes) {
+      const p = membranePos(m);
+      const d = Math.hypot(x - p.x, y - p.y);
+      if (d < p.r + 20) return m;
+    }
+    return null;
+  }
+  canvas.addEventListener('pointerdown', e => {
+    if (!running) return;
+    const m = pickMembrane(e.clientX, e.clientY);
+    if (m) { dragM = m; dragStartY = e.clientY; dragStartF = m.f; }
+  });
+  window.addEventListener('pointermove', e => {
+    if (!dragM) return;
+    const dy = dragStartY - e.clientY; // up = positive
+    const delta = dy * 1.2;
+    dragM.fv += delta * 0.05;
+    dragM.f = clampF(dragM.f + delta * 0.4);
+  });
+  window.addEventListener('pointerup', e => {
+    if (dragM) {
+      const dy = dragStartY - e.clientY;
+      sndSwipe(Math.min(1, Math.abs(dy) / 80));
+      dragM = null;
+    }
+  });
+  // touch fallback
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (!running) return;
+    const t = e.touches[0];
+    const m = pickMembrane(t.clientX, t.clientY);
+    if (m) { dragM = m; dragStartY = t.clientY; dragStartF = m.f; }
+  }, { passive: false });
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (!dragM) return;
+    const t = e.touches[0];
+    const dy = dragStartY - t.clientY;
+    dragM.fv += dy * 1.2 * 0.05;
+    dragM.f = clampF(dragM.f + dy * 1.2 * 0.4);
+  }, { passive: false });
+  canvas.addEventListener('touchend', e => {
+    e.preventDefault();
+    if (dragM) { sndSwipe(0.5); dragM = null; }
+  }, { passive: false });
+
+  muteBtn.addEventListener('click', () => {
+    muted = !muted;
+    muteBtn.textContent = muted ? '🔇' : '🔊';
+    if (actx) actx.destination && (actx.state);
+  });
+
+  // ===== LOOP =====
+  function loop(t) {
+    rafId = requestAnimationFrame(loop);
+    if (!lastT) lastT = t;
+    let dt = (t - lastT) / 1000;
+    lastT = t;
+    if (dt > 0.1) dt = 0.1;
+    if (!running) return;
+    const cfg = levelConfig(level);
+    timeLeft -= dt;
+    for (const m of membranes) m.update(dt, level, cfg.winPct, cfg.drift);
+    // shuffle
+    if (cfg.shuf > 0) {
+      shuffleTimer -= dt;
+      if (shuffleTimer <= 0) { shuffleTargets(); shuffleTimer = cfg.shuf; }
+    }
+    checkBeat();
+    // drain penalty
+    for (const m of membranes) {
+      if (m.drain > 5) {
+        score = Math.max(0, score - 20);
+        m.drain = 0;
+        updateHud();
+      }
+    }
+    render();
+    updateHud();
+    // win
+    if (resCount >= 5) { levelClear(); return; }
+    // lose
+    if (timeLeft <= 0) { gameOver(); return; }
+  }
+
+  function levelClear() {
+    running = false;
+    score += 20;
+    updateHud();
+    showMsg('✓ уровень! +20');
+    sndResonance(660);
+    setTimeout(() => {
+      level++;
+      timeLeft = 90;
+      buildMembranes();
+      updateHud();
+      running = true;
+      lastT = 0;
+    }, 1300);
+  }
+  function gameOver() {
+    running = false;
+    sndGameOver();
+    showMsg('Конец · счёт ' + score);
+    setTimeout(() => {
+      overlay.classList.remove('hidden');
+      overlay.querySelector('.sub').textContent = 'Счёт: ' + score + ' · Уровень: ' + level + ' · Резонансов: ' + resCount;
+      startBtn.textContent = '↻ Ещё раз';
+    }, 1600);
+  }
+
+  startBtn.addEventListener('click', () => {
+    initAudio();
+    if (actx.state === 'suspended') actx.resume();
+    overlay.classList.add('hidden');
+    level = 1; score = 0; timeLeft = 90; resCount = 0;
+    buildMembranes();
+    updateHud();
+    running = true;
+    lastT = 0;
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(loop);
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
