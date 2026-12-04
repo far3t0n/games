@@ -54,7 +54,7 @@ const COLORS = [
   ['rgba(196,120,255,.25)','#c478ff'],
 ];
 const GAME_MS = 30000;
-let score = 0, combo = 0, comboTimer = null, running = false, endAt = 0, best = +(localStorage.getItem('bubble-tap-best')||0);
+let score = 0, combo = 0, comboTimer = null, running = false, endAt = 0, lastSpawn = 0, best = +(localStorage.getItem('bubble-tap-best')||0);
 bestEl.textContent = 'Рекорд: ' + best;
 
 function rnd(a,b){ return a + Math.random()*(b-a); }
@@ -73,6 +73,7 @@ function spawnBubble(){
   b.dataset.life = String(Math.max(1200, 2600 - (score/15)*40));
   b.addEventListener('pointerdown', e => { e.preventDefault(); pop(b); }, {passive:false});
   b._born = performance.now();
+  lastSpawn = performance.now();
   board.appendChild(b);
   setTimeout(() => { if(b.parentNode){ b.remove(); combo = 0; comboEl.textContent=''; } }, +b.dataset.life);
 }
@@ -105,10 +106,9 @@ function tick(){
   if(!running) return;
   const left = endAt - performance.now();
   if(left <= 0){ return endGame(); }
-  // spawn cadence ramps up with score
   const interval = Math.max(380, 750 - score*2);
-  if(Math.random() < 0.045) spawnBubble();
-  if(performance.now() % interval < 16.7 && board.children.length < 12) spawnBubble();
+  // spawn cadence ramps up with score
+  if(performance.now() - lastSpawn > interval && board.children.length < 12) spawnBubble();
   statusEl.textContent = 'Осталось: ' + Math.ceil(left/1000) + ' c';
   requestAnimationFrame(tick);
 }
