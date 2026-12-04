@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Баланс на палке</title>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --dim:#7d8590; --acc:#58a6ff; --good:#3fb950; --bad:#f85149; --warn:#d29922; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); overflow:hidden; touch-action:manipulation; }
+  body { font-family:system-ui,-apple-system,sans-serif; display:flex; flex-direction:column; align-items:center; }
+  #hud { width:100%; max-width:600px; display:flex; justify-content:space-between; padding:10px 14px 2px; font-size:14px; color:var(--dim); }
+  #hud b { color:var(--fg); font-size:18px; }
+  #hud #ang b { transition:color .2s; }
+  #hud #ang b.danger { color:var(--bad); }
+  #hud #ang b.warn { color:var(--warn); }
+  #wrap { position:relative; width:100%; max-width:600px; flex:1; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; touch-action:none; }
+  #hint { padding:4px 0 10px; font-size:13px; color:var(--dim); }
+  #overlay { position:fixed; inset:0; background:rgba(13,17,23,.88); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; z-index:10; }
+  #overlay h1 { font-size:26px; font-weight:700; }
+  #overlay p { color:var(--dim); font-size:14px; text-align:center; max-width:320px; line-height:1.5; }
+  #overlay .big { font-size:40px; color:var(--acc); font-weight:800; }
+  #overlay button { margin-top:8px; background:var(--acc); color:#0d1117; border:0; border-radius:10px; padding:12px 34px; font-size:17px; font-weight:700; cursor:pointer; }
+  #overlay button:active { transform:scale(.97); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>Score <b id="score">0</b></div>
+  <div>Best <b id="best">0</b></div>
+  <div id="ang">Угол <b id="angle">0°</b></div>
+</div>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="hint">Тап по левой/правой половине — положить блок</div>
+<div id="overlay">
+  <h1>⚖️ Баланс на палке</h1>
+  <p>Падают блоки 1–5 кг. Тап по половине экрана кладёт блок туда.<br>Палка вращается по моменту силы: <b>вес × плечо</b>.<br>Угол ≥ 30° — проигрыш. Держи баланс!</p>
+  <div class="big" id="finalScore"></div>
+  <button id="startBtn">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function(){
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const scoreEl=document.getElementById('score'),bestEl=document.getElementById('best'),
+      angleEl=document.getElementById('angle'),angWrap=document.getElementById('ang'),
+      overlay=document.getElementById('overlay'),finalEl=document.getElementById('finalScore'),
+      startBtn=document.getElementById('startBtn');
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  const r=document.getElementById('wrap').getBoundingClientRect();
+  W=Math.min(600,r.width); H=r.height;
+  cv.width=W*DPR; cv.height=H*DPR; cv.style.width=W+'px'; cv.style.height=H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize',resize);
+
+// ---------- ЗВУК (Web Audio API) ----------
+let AC=null;
+function audio(){ if(!AC){ try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){} } if(AC&&AC.state==='suspended')AC.resume(); return AC; }
+function tone(f0,f1,dur,vol,type){
+  const ac=audio(); if(!ac)return;
+  const o=ac.createOscillator(),g=ac.createGain();
+  o.type=type||'sine';
+  o.frequency.setValueAtTime(f0,ac.currentTime);
+  if(f1&&f1!==f0)o.frequency.exponentialRampToValueAtTime(f1,ac.currentTime+dur);
+  g.gain.setValueAtTime(vol,ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+dur);
+  o.connect(g).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime+dur+0.02);
+}
+function arpeggio(){ [400,500,650,800].forEach((f,i)=>setTimeout(()=>tone(f,f,0.12,0.25,'triangle'),i*90)); }
+const sClick=()=>tone(400,400,0.05,0.2,'square');
+const sPlace=w=>tone(150,120,0.1,Math.min(0.5,0.12+w*0.06),'square');
+const sCreak=()=>tone(100,80,0.2,0.15,'sawtooth');
+const sDanger=()=>tone(300,300,0.08,0.2,'square');
+const sFail=()=>tone(80,40,0.35,0.5,'sawtooth');
+let creakT=0,dangerT=0;
+
+// ---------- СОСТОЯНИЕ ----------
+const MAX_ANGLE=30*Math.PI/180;
+let running=false,angle=0,angVel=0,score=0,best=+(localStorage.getItem('bb-best')||0);
+let blocks=[],falling=[],level=1,spawnT=0,shakeT=0,flashT=0;
+bestEl.textContent=best;
+const BEAM_LEN=()=>Math.min(W*0.82,520);
+const PIVOT={x:0,y:0};
+function pivot(){ PIVOT.x=W/2; PIVOT.y=H*0.42; }
+
+function levelParams(){
+  // weight range, fall speed, double chance, threshold angle, friction
+  if(level<=3) return {wMin:1,wMax:3,speed:90,dbl:0,thresh:MAX_ANGLE,fric:2.2};
+  if(level<=6) return {wMin:1,wMax:5,speed:130,dbl:0.25,thresh:MAX_ANGLE,fric:2.0};
+  return {wMin:2,wMax:5,speed:170,dbl:0.4,thresh:20*Math.PI/180,fric:1.6};
+}
+function makeFalling(){
+  const p=levelParams();
+  const w=p.wMin+Math.floor(Math.random()*(p.wMax-p.wMin+1));
+  const f={w, x:0, arm:(Math.random()*0.32+0.14), side:Math.random()<0.5?-1:1, size:14+w*4};
+  pivot();
+  f.y=PIVOT.y-170;
+  return f;
+}
+function reset(){
+  angle=0;angVel=0;score=0;level=1;blocks=[];falling=[];spawnT=0.4;shakeT=0;flashT=0;
+  scoreEl.textContent='0';
+}
+function start(){
+  audio(); reset(); running=true; overlay.classList.add('hidden');
+}
+function gameOver(){
+  running=false;
+  sFail(); shakeT=0.5;
+  if(score>best){best=score;localStorage.setItem('bb-best',best);}
+  bestEl.textContent=best;
+  setTimeout(()=>{
+    finalEl.textContent='Score: '+score;
+    startBtn.textContent='Заново';
+    overlay.classList.remove('hidden');
+  },700);
+}
+
+// ---------- ФИЗИКА ----------
+function torque(){
+  let t=0;
+  for(const b of blocks) t+=b.w*b.arm*b.side;
+  return t;
+}
+function place(f){
+  blocks.push({w:f.w,arm:f.arm,side:f.side,size:f.size,placedT:performance.now()});
+  sPlace(f.w);
+  flashT=0.15;
+  score+=f.w*10;
+  // уровень: каждые 12 блоков
+  const newLevel=Math.floor(blocks.length/12)+1;
+  if(newLevel>level){level=newLevel;arpeggio();}
+  scoreEl.textContent=score;
+}
+
+let lastT=0;
+function tick(t){
+  requestAnimationFrame(tick);
+  if(!lastT)lastT=t;
+  let dt=(t-lastT)/1000; lastT=t;
+  if(dt>0.1)dt=0.1;
+  if(running){
+    const p=levelParams();
+    // спавн
+    spawnT-=dt;
+    if(spawnT<=0){
+      falling.push(makeFalling());
+      if(Math.random()<p.dbl)falling.push(makeFalling());
+      spawnT=Math.max(0.55, 1.6-level*0.09)*(0.8+Math.random()*0.4);
+      sClick();
+    }
+    // падение
+    pivot();
+    for(let i=falling.length-1;i>=0;i--){
+      const f=falling[i];
+      f.y+=p.speed*dt;
+      const by=PIVOT.y+f.side*f.arm*BEAM_LEN()*Math.sin(angle);
+      if(f.y>=by-6){
+        place(f);
+        angVel+=(f.w*f.arm*f.side)*0.0035;
+        falling.splice(i,1);
+      }
+    }
+    // вращение
+    const tq=torque();
+    angVel+=tq*0.011*dt;           // ускорение от момента
+    angVel-=angVel*p.fric*dt;       // трение
+    angle+=angVel*dt*60;
+    // звуки предупреждения
+    const adeg=Math.abs(angle)*180/Math.PI;
+    creakT-=dt; dangerT-=dt;
+    if(adeg>10&&creakT<=0){sCreak();creakT=0.5;}
+    if(adeg>p.thresh*180/Math.PI*0.83&&dangerT<=0){sDanger();dangerT=0.3;}
+    angleEl.textContent=adeg.toFixed(0)+'°';
+    angleEl.className=adeg>=p.thresh*180/Math.PI*0.83?'danger':(adeg>10?'warn':'');
+    if(Math.abs(angle)>=p.thresh){gameOver();}
+    // shake
+    if(shakeT>0)shakeT-=dt;
+    if(flashT>0)flashT-=dt;
+  }
+  draw();
+}
+
+function draw(){
+  pivot();
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(shakeT>0){ctx.translate((Math.random()-0.5)*8*shakeT*2,(Math.random()-0.5)*8*shakeT*2);}
+  // опора
+  ctx.fillStyle='#30363d';
+  ctx.beginPath();
+  ctx.moveTo(PIVOT.x,PIVOT.y);
+  ctx.lineTo(PIVOT.x-26,PIVOT.y+90);
+  ctx.lineTo(PIVOT.x+26,PIVOT.y+90);
+  ctx.closePath();ctx.fill();
+  ctx.fillStyle='#21262d';
+  ctx.fillRect(PIVOT.x-40,PIVOT.y+88,80,8);
+
+  // палка
+  const L=BEAM_LEN()/2;
+  const ca=Math.cos(angle),sa=Math.sin(angle);
+  ctx.save();
+  ctx.translate(PIVOT.x,PIVOT.y);
+  ctx.rotate(angle);
+  const adeg=Math.abs(angle)*180/Math.PI;
+  const beamCol=adeg>20?'#f85149':(adeg>10?'#d29922':'#8b949e');
+  ctx.strokeStyle=beamCol;
+  ctx.lineWidth=10;
+  ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(-L,0);ctx.lineTo(L,0);ctx.stroke();
+  // метки плеч
+  ctx.strokeStyle='rgba(255,255,255,0.15)';ctx.lineWidth=1;
+  for(let i=1;i<6;i++){
+    const x=L*i/6;
+    ctx.beginPath();ctx.moveTo(x,-5);ctx.lineTo(x,5);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(-x,-5);ctx.lineTo(-x,5);ctx.stroke();
+  }
+  // лежащие блоки
+  for(const b of blocks){
+    const bx=b.side*b.arm*L;
+    const t=(performance.now()-b.placedT)/250;
+    const sc=Math.min(1,1+(0.25*(1-Math.min(t,1))));
+    drawBlock(bx,-(b.size/2)*sc,b.size*sc,b.w,1);
+  }
+  ctx.restore();
+
+  // падающие блоки (экранная координата, летят к точке на палке)
+  for(const f of falling){
+    const tx=PIVOT.x+f.side*f.arm*L*ca;
+    drawBlock(tx,f.y,f.size,f.w,0.9);
+  }
+
+  // вспышка при размещении
+  if(flashT>0){
+    ctx.fillStyle='rgba(88,166,255,'+(flashT*0.8)+')';
+    ctx.fillRect(0,0,W,H);
+  }
+  // индикатор угла
+  ctx.fillStyle='rgba(230,237,243,0.5)';
+  ctx.font='12px system-ui';
+  ctx.textAlign='center';
+  const p=levelParams();
+  ctx.fillText('порог '+(p.thresh*180/Math.PI).toFixed(0)+'°',PIVOT.x,H-8);
+  ctx.restore();
+}
+function drawBlock(x,y,s,w,alpha){
+  const col=w>=5?'#f85149':w>=4?'#d29922':w>=3?'#58a6ff':'#3fb950';
+  ctx.globalAlpha=alpha;
+  ctx.fillStyle=col;
+  ctx.strokeStyle='rgba(0,0,0,0.4)';
+  const r=4;
+  ctx.beginPath();
+  ctx.roundRect(x-s/2,y-s/2,s,s,r);
+  ctx.fill();ctx.stroke();
+  ctx.fillStyle='#0d1117';
+  ctx.font='bold '+Math.max(10,s*0.5)+'px system-ui';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(w+'кг',x,y+1);
+  ctx.textBaseline='alphabetic';
+  ctx.globalAlpha=1;
+}
+
+// ---------- ВВОД ----------
+function onTap(x,y){
+  if(!running)return;
+  // падающие блоки: тап по стороне экрана кладёт ближайший блок к этой стороне
+  // (все падающие блоки текущей стороны — кладём самый первый)
+  const side=x<W/2?-1:1;
+  // кладём ближайший (самый низкий) блок этой стороны
+  let idx=-1,lowest=-1e9;
+  for(let i=0;i<falling.length;i++){
+    if(falling[i].side===side&&falling[i].y>lowest){lowest=falling[i].y;idx=i;}
+  }
+  if(idx>=0){
+    const f=falling.splice(idx,1)[0];
+    place(f);
+    angVel+=(f.w*f.arm*f.side)*0.0035;
+  }
+}
+cv.addEventListener('pointerdown',e=>{
+  e.preventDefault();
+  const r=cv.getBoundingClientRect();
+  onTap(e.clientX-r.left,e.clientY-r.top);
+},{passive:false});
+startBtn.addEventListener('click',start);
+resize();
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
