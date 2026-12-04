@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🐦 Flappy (Vanilla)</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐦</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+html, body { height:100%; overflow:hidden; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; }
+body { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:8px; }
+.hud { display:flex; gap:16px; margin-bottom:8px; font-size:14px; }
+.hud span { color:var(--acc); font-weight:bold; }
+.wrap { position:relative; width:100%; max-width:300px; aspect-ratio:3/4; }
+canvas { width:100%; height:100%; border-radius:10px; border:2px solid var(--border); background:#0f0f1a; display:block; touch-action:none; }
+.overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(10,10,15,0.85); border-radius:10px; z-index:2; }
+.overlay h2 { font-size:26px; color:var(--acc); margin-bottom:8px; }
+.overlay p { font-size:15px; color:var(--fg); margin-bottom:16px; }
+.btn { padding:14px 36px; background:var(--acc); color:var(--bg); border:none; border-radius:10px; font-size:18px; font-weight:bold; cursor:pointer; }
+.btn:active { transform:scale(0.96); }
+.hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="hud">Score: <span id="score">0</span> | Best: <span id="best">0</span></div>
+<div class="wrap">
+<canvas id="c"></canvas>
+<div class="overlay" id="ovStart">
+<h2>🐦 Flappy (Vanilla)</h2>
+<p>Тап/клик/пробел — взмах</p>
+<button class="btn" id="btnStart">Старт</button>
+</div>
+<div class="overlay hidden" id="ovEnd">
+<h2>💀 Конец</h2>
+<p>Тапни, чтобы начать заново</p>
+</div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const W=300, H=400;
+const c=document.getElementById('c'), ctx=c.getContext('2d');
+const scoreEl=document.getElementById('score'), bestEl=document.getElementById('best');
+const ovStart=document.getElementById('ovStart'), ovEnd=document.getElementById('ovEnd');
+const btnStart=document.getElementById('btnStart');
+let best=parseInt(localStorage.getItem('flappy_vanilla_best')||'0');
+bestEl.textContent=best;
+let score, birdY, vel, pipes, running=false, animId, lastTime, audioCtx;
+const GROUND=0, GRAVITY=0.35, FLAP=-6, PIPE_W=50, PIPE_GAP=140, BIRD_X=50, BIRD_R=14;
+
+function initAudio(){ if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)(); }
+function playFlap(){ if(!audioCtx) return; const o=audioCtx.createOscillator(),g=audioCtx.createGain(); o.connect(g); g.connect(audioCtx.destination); o.frequency.setValueAtTime(400,audioCtx.currentTime); o.frequency.exponentialRampToValueAtTime(600,audioCtx.currentTime+0.1); g.gain.setValueAtTime(0.2,audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(0.01,audioCtx.currentTime+0.1); o.start(); o.stop(audioCtx.currentTime+0.1); }
+function playScore(){ if(!audioCtx) return; const o=audioCtx.createOscillator(),g=audioCtx.createGain(); o.connect(g); g.connect(audioCtx.destination); o.frequency.setValueAtTime(800,audioCtx.currentTime); g.gain.setValueAtTime(0.15,audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(0.01,audioCtx.currentTime+0.15); o.start(); o.stop(audioCtx.currentTime+0.15); }
+
+function spawnPipe(){ const top=60+Math.random()*(H-PIPE_GAP-120); pipes.push({x:W, top, scored:false}); }
+function reset(){ birdY=H/2; vel=0; pipes=[]; score=0; scoreEl.textContent=0; spawnPipe(); }
+function start(){ initAudio(); reset(); running=true; lastTime=performance.now(); ovStart.classList.add('hidden'); ovEnd.classList.add('hidden'); animId=requestAnimationFrame(update); }
+function flap(){ if(!running){ start(); return; } vel=FLAP; playFlap(); }
+function update(time){ if(!running) return; const dt=Math.min((time-lastTime)/16.67,2); lastTime=time; vel+=GRAVITY*dt; birdY+=vel*dt; for(const p of pipes) p.x-=2.5*dt; pipes=pipes.filter(p=>p.x>-PIPE_W); if(pipes.length<2) spawnPipe(); for(const p of pipes){ if(!p.scored && p.x+PIPE_W<BIRD_X){ p.scored=true; score++; scoreEl.textContent=score; playScore(); } } if(birdY+BIRD_R>H || birdY-BIRD_R<0) return gameOver(); for(const p of pipes){ if(BIRD_X+BIRD_R>p.x && BIRD_X-BIRD_R<p.x+PIPE_W){ if(birdY-BIRD_R<p.top || birdY+BIRD_R>p.top+PIPE_GAP) return gameOver(); } } draw(); animId=requestAnimationFrame(update); }
+function draw(){ ctx.clearRect(0,0,W,H); ctx.fillStyle='#44aaff'; for(const p of pipes){ ctx.fillRect(p.x,0,PIPE_W,p.top); ctx.fillRect(p.x,p.top+PIPE_GAP,PIPE_W,H-p.top-PIPE_GAP); } ctx.fillStyle='#ffdd44'; ctx.beginPath(); ctx.arc(BIRD_X,birdY,BIRD_R,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#0a0a0f'; ctx.beginPath(); ctx.arc(BIRD_X+5,birdY-4,3,0,Math.PI*2); ctx.fill(); }
+function gameOver(){ running=false; cancelAnimationFrame(animId); if(score>best){ best=score; localStorage.setItem('flappy_vanilla_best',best); bestEl.textContent=best; } ovEnd.classList.remove('hidden'); }
+
+c.addEventListener('pointerdown', flap);
+document.addEventListener('keydown', e=>{ if(e.code==='Space') flap(); });
+btnStart.addEventListener('click', start);
+
+c.width=W; c.height=H;
+reset();
+draw();
+</script>
+</body>
+</html>
