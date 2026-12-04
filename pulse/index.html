@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>💓 Пульс</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💓</text></svg>">
+<style>
+:root { --bg:#0a0a12; --fg:#e0e0e8; --acc:#ff2d78; --card:#12121f; --border:#2a2a4a; --good:#00ffcc; --bad:#ff4455; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; overflow:hidden; touch-action:manipulation; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); letter-spacing:1px; }
+.game { background:var(--card); border:2px solid var(--border); border-radius:14px; padding:12px; max-width:440px; width:100%; }
+#score { text-align:center; font-size:26px; color:var(--acc); font-variant-numeric:tabular-nums; }
+#best { text-align:center; font-size:12px; color:#6a7; margin-bottom:6px; }
+#combo { text-align:center; font-size:16px; color:var(--good); min-height:20px; font-variant-numeric:tabular-nums; }
+#bpm { text-align:center; font-size:13px; color:#889; margin-bottom:6px; }
+#judgement { text-align:center; font-size:20px; font-weight:bold; min-height:26px; letter-spacing:2px; }
+.j-perfect { color:var(--good); }
+.j-good { color:#ffd24d; }
+.j-miss { color:var(--bad); }
+#wrap { position:relative; width:100%; aspect-ratio:1; background:#08080f; border-radius:10px; overflow:hidden; display:flex; align-items:center; justify-content:center; cursor:pointer; user-select:none; }
+#pulse { width:60%; aspect-ratio:1; border-radius:50%; background:radial-gradient(circle, var(--acc) 0%, #7a1040 70%, transparent 72%); transform:scale(1); will-change:transform; }
+#ring { position:absolute; width:80%; aspect-ratio:1; border-radius:50%; border:2px solid #3a1a2a; pointer-events:none; }
+#misses { text-align:center; font-size:14px; margin-top:8px; letter-spacing:3px; color:var(--bad); }
+#status { text-align:center; margin-top:6px; font-size:13px; color:#889; min-height:18px; }
+.btn { display:block; width:100%; padding:14px; margin-top:10px; background:var(--acc); color:#fff; border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.88; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>💓 Пульс</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best"></div>
+    <div id="combo"></div>
+    <div id="bpm">100 BPM</div>
+    <div id="judgement"></div>
+    <div id="wrap"><div id="ring"></div><div id="pulse"></div></div>
+    <div id="misses"></div>
+    <div id="status">Тапай в момент пика пульса. 10 промахов — конец.</div>
+    <button class="btn" id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const pulseEl = $('pulse'), ringEl = $('ring'), wrapEl = $('wrap'), btn = $('start');
+let ac;
+function audio(){ if(!ac) ac = new (window.AudioContext||window.webkitAudioContext)(); return ac; }
+function beep(freq, dur, vol, type='sine', slideTo){
+    const a = audio(); const o = a.createOscillator(); const g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, a.currentTime);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime+dur);
+    g.gain.setValueAtTime(vol, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime+dur);
+    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime+dur);
+}
+function kick(){ beep(150, 0.1, 0.5, 'sine', 50); }
+function sPerfect(){ beep(800, 0.05, 0.3); }
+function sGood(){ beep(400, 0.05, 0.2); }
+function sMiss(){ beep(200, 0.1, 0.3, 'sawtooth'); beep(210, 0.1, 0.3, 'sawtooth'); }
+function sCombo(){ [400,500,600,800].forEach((f,i)=>setTimeout(()=>beep(f,0.07,0.25), i*60)); }
+function sOver(){ beep(100, 0.5, 0.4, 'sine', 60); }
+
+// ============ STATE ============
+let bpm=100, score=0, best=+(localStorage.pulseBest||0), combo=0, perfects=0, misses=0, started=false, over=false;
+let beatTime=0, nextBeat=0, tapCooldown=false;
+
+$('best').textContent = best>0 ? 'Рекорд: '+best : '';
+
+function period(){ return 60000/bpm; }
+
+function judgementText(j){
+    const el = $('judgement');
+    if(j==='PERFECT'){ el.textContent='PERFECT'; el.className='j-perfect'; }
+    else if(j==='GOOD'){ el.textContent='GOOD'; el.className='j-good'; }
+    else { el.textContent='MISS'; el.className='j-miss'; }
+}
+
+function onMiss(){
+    misses++;
+    $('misses').textContent = '✕'.repeat(misses);
+    if(misses>=10) gameOver();
+}
+
+function gameOver(){
+    over = true;
+    sOver();
+    if(score>best){ best=score; localStorage.pulseBest=best; $('best').textContent='Рекорд: '+best; }
+    $('status').textContent = 'Конец. Score: '+score+' — нажми, чтобы ещё раз';
+    btn.textContent = 'Ещё раз';
+    btn.style.display = 'block';
+}
+
+function onBeat(){
+    kick();
+    const p = period();
+    // scale up to 1.25 at the beat (t=0), ease back down — pulse peaks AT the beat
+    // we set transform every frame in rAF based on time since beat
+    beatTime = performance.now();
+}
+
+function tap(){
+    if(!started || over) return;
+    if(tapCooldown) return;
+    tapCooldown = true;
+    setTimeout(()=>tapCooldown=false, 100);
+
+    const now = performance.now();
+    const p = period();
+    // distance to nearest beat (current or previous)
+    let dt = (now - beatTime) % p;
+    let dist = Math.min(dt, p - dt);
+
+    if(dist <= 80){
+        judgementText('PERFECT');
+        combo++; perfects++;
+        score += Math.round(100 * (bpm/100) * (1 + combo*0.1));
+        sPerfect();
+        if(perfects % 10 === 0){
+            sCombo();
+            if(bpm < 140){ bpm += 4; $('bpm').textContent = bpm+' BPM'; }
+        }
+    } else if(dist <= 150){
+        judgementText('GOOD');
+        combo++;
+        score += Math.round(40 * (bpm/100));
+        sGood();
+    } else {
+        judgementText('MISS');
+        combo = 0;
+        sMiss();
+        onMiss();
+    }
+    $('score').textContent = score;
+    $('combo').textContent = combo>1 ? 'combo x'+combo : '';
+}
+
+// ============ RENDER LOOP ============
+let noise = 0;
+function frame(){
+    if(started && !over){
+        const p = period();
+        const t = (performance.now() - beatTime) % p;
+        // envelope: sharp attack at beat, decay
+        const env = Math.exp(-t / (p*0.25));
+        const scale = 1 + 0.25 * env;
+        pulseEl.style.transform = 'scale('+scale.toFixed(3)+')';
+        ringEl.style.borderColor = env>0.5 ? '#ff2d78' : '#3a1a2a';
+    }
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function start(){
+    ac && ac.resume();
+    if(!started){
+        started = true;
+        btn.style.display = 'none';
+        $('status').textContent = 'Тапай в такт';
+        nextBeat = performance.now() + 300;
+    }
+    // reset for restart
+    bpm=100; score=0; combo=0; perfects=0; misses=0; over=false;
+    $('bpm').textContent = bpm+' BPM';
+    $('score').textContent = '0';
+    $('combo').textContent = '';
+    $('misses').textContent = '';
+    $('judgement').textContent = '';
+    // metronome: schedule beats via rAF timing
+    beatTime = performance.now();
+    const sched = () => {
+        if(!started || over) return;
+        const now = performance.now();
+        if(now >= nextBeat){
+            onBeat();
+            nextBeat += period();
+            if(nextBeat < now) nextBeat = now + period();
+        }
+        requestAnimationFrame(sched);
+    };
+    requestAnimationFrame(sched);
+}
+
+btn.addEventListener('click', e => { e.stopPropagation(); start(); });
+wrapEl.addEventListener('pointerdown', e => { e.preventDefault(); tap(); });
+document.addEventListener('keydown', e => {
+    if(e.code==='Space'||e.code==='Enter'){ e.preventDefault(); if(!started||over) start(); else tap(); }
+});
+</script>
+</body>
+</html>
