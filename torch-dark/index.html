@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Факел во тьме — torch-dark</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: #04060c; color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    z-index: 10; font-size: 14px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  #round { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #energy .bar { display: inline-block; width: 60px; height: 8px; background: #1a2236; border-radius: 4px; overflow: hidden; vertical-align: middle; margin-left: 6px; }
+  #energy .fill { height: 100%; background: #ffd27e; border-radius: 4px; transition: width 0.1s linear; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(4,6,12,0.93);
+    z-index: 20; text-align: center; padding: 20px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 28px; margin-bottom: 12px; color: #ffb45e; }
+  #overlay p { font-size: 15px; line-height: 1.55; max-width: 400px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay .big { font-size: 26px; color: #8ff0c8; margin: 12px 0; }
+  #overlay button {
+    margin-top: 18px;
+    background: #1b2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    font-size: 17px; padding: 12px 30px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+  #banner {
+    position: absolute; top: 48%; left: 0; right: 0;
+    text-align: center; z-index: 15; pointer-events: none;
+    font-size: 22px; font-weight: 700;
+    color: #ffd27e; text-shadow: 0 0 18px rgba(255,180,94,0.55);
+    opacity: 0; transition: opacity 0.25s;
+  }
+  #banner.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <span class="hud-item" id="round">Раунд 1</span>
+    <span class="hud-item" id="energy">⚡<span class="bar"><span class="fill" id="energyFill"></span></span></span>
+    <span class="hud-item" id="score">Score: 0</span>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="banner"></div>
+  <div id="overlay">
+    <h1>Факел во тьме</h1>
+    <p>Держи палец на экране — факел горит и следует за пальцем <b>с запаздыванием</b>. Он тратит энергию; убери палец — факел гаснет и энергия копится.</p>
+    <p>Цели видны <b>только внутри факела</b>. Как только цель впервые осветилась, у неё <b>2 секунды</b> жизни — тапни, пока горит. Все цели = победа.</p>
+    <p class="big" id="ovBig"></p>
+    <button id="startBtn">Играть</button>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hud = {
+    round: document.getElementById('round'),
+    score: document.getElementById('score'),
+    energyFill: document.getElementById('energyFill'),
+  };
+  const overlay = document.getElementById('overlay');
+  const ovBig = document.getElementById('ovBig');
+  const startBtn = document.getElementById('startBtn');
+  const bannerEl = document.getElementById('banner');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- Audio (Web Audio API) ----------
+  let AC = null;
+  function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); return AC; }
+  function blip(freq, dur, gain, type, slideTo) {
+    try {
+      const ac = audio();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, ac.currentTime);
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+      g.gain.setValueAtTime(gain, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+  let noiseBuf = null;
+  function noiseBufGet() {
+    if (noiseBuf) return noiseBuf;
+    const ac = audio();
+    const len = ac.sampleRate * 0.5;
+    noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    return noiseBuf;
+  }
+  function noiseBurst(dur, gain, lp) {
+    try {
+      const ac = audio();
+      const src = ac.createBufferSource();
+      src.buffer = noiseBufGet();
+      const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lp;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(gain, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      src.connect(f); f.connect(g); g.connect(ac.destination);
+      src.start(); src.stop(ac.currentTime + dur);
+    } catch (e) {}
+  }
+  // torch flame sound
+  let flameSrc = null, flameGain = null, flameFilter = null;
+  function flameStart() {
+    try {
+      const ac = audio();
+      if (flameSrc) return;
+      flameSrc = ac.createBufferSource();
+      flameSrc.buffer = noiseBufGet(); flameSrc.loop = true;
+      flameFilter = ac.createBiquadFilter(); flameFilter.type = 'bandpass';
+      flameFilter.frequency.value = 900; flameFilter.Q.value = 0.8;
+      flameGain = ac.createGain(); flameGain.gain.value = 0;
+      flameSrc.connect(flameFilter); flameFilter.connect(flameGain); flameGain.connect(ac.destination);
+      flameSrc.start();
+    } catch (e) {}
+  }
+  function flameSet(v) {
+    if (flameGain) { try { flameGain.gain.setTargetAtTime(v, audio().currentTime, 0.08); } catch (e) {} }
+  }
+  function flameStop() { flameSet(0); }
+  function arpeggio() { [523, 659, 784, 1047, 1319].forEach((f, i) => setTimeout(() => blip(f, 0.18, 0.22, 'triangle'), i * 90)); }
+
+  // ---------- Game state ----------
+  const ROUND_CFG = [
+    { n: 8,  R: 80, alpha: 0.12, drain: 10, life: 2.0, fakes: 0 },
+    { n: 10, R: 75, alpha: 0.10, drain: 12, life: 1.8, fakes: 0 },
+    { n: 12, R: 70, alpha: 0.08, drain: 15, life: 1.5, fakes: 0 },
+    { n: 13, R: 66, alpha: 0.07, drain: 17, life: 1.3, fakes: 1 },
+    { n: 14, R: 63, alpha: 0.06, drain: 18, life: 1.1, fakes: 1 },
+    { n: 15, R: 60, alpha: 0.05, drain: 20, life: 1.0, fakes: 2 },
+  ];
+  const state = {
+    running: false,
+    round: 0,
+    score: 0,
+    targets: [],   // {x,y, lit, litAt, fake, dead}
+    torch: { x: 0, y: 0, on: false },
+    finger: { x: 0, y: 0, down: false },
+    energy: 100,
+    won: false,
+  };
+
+  function startRound(r) {
+    const cfg = ROUND_CFG[Math.min(r, ROUND_CFG.length - 1)];
+    state.round = r;
+    state.energy = 100;
+    state.won = false;
+    state.torch.on = false;
+    state.finger.down = false;
+    state.torch.x = W / 2; state.torch.y = H / 2;
+    state.targets = [];
+    const total = cfg.n + cfg.fakes;
+    // poisson-ish placement: min distance
+    const minD = Math.max(50, (Math.sqrt(W * H) / Math.sqrt(total)) * 0.55);
+    let tries = 0;
+    while (state.targets.length < total && tries < 4000) {
+      tries++;
+      const x = 30 + Math.random() * (W - 60);
+      const y = 70 + Math.random() * (H - 100);
+      let ok = true;
+      for (const t of state.targets) {
+        if (Math.hypot(t.x - x, t.y - y) < minD) { ok = false; break; }
+      }
+      if (!ok) continue;
+      state.targets.push({ x, y, lit: false, litAt: 0, fake: false, dead: false });
+    }
+    // mark fakes
+    for (let i = 0; i < cfg.fakes; i++) {
+      if (state.targets.length > 0) {
+        const idx = Math.floor(Math.random() * state.targets.length);
+        state.targets[idx].fake = true;
+      }
+    }
+    hud.round.textContent = 'Раунд ' + (r + 1);
+    hud.score.textContent = 'Score: ' + state.score;
+    state.running = true;
+  }
+
+  function showOverlay(title, msg, btnText, cb) {
+    ovBig.textContent = msg;
+    startBtn.textContent = btnText;
+    startBtn.onclick = () => { audio(); cb(); };
+    document.querySelector('#overlay h1').textContent = title;
+    overlay.classList.remove('hidden');
+  }
+
+  function banner(text, ms) {
+    bannerEl.textContent = text;
+    bannerEl.classList.add('show');
+    clearTimeout(banner._t);
+    banner._t = setTimeout(() => bannerEl.classList.remove('show'), ms || 900);
+  }
+
+  startBtn.onclick = () => { audio(); startRound(0); overlay.classList.add('hidden'); };
+
+  function winRound() {
+    if (!state.running) return;
+    state.running = false;
+    state.won = true;
+    flameStop();
+    const bonus = Math.round(state.energy);
+    state.score += 100 + bonus;
+    hud.score.textContent = 'Score: ' + state.score;
+    arpeggio();
+    if (state.round >= ROUND_CFG.length - 1) {
+      showOverlay('Победа!', 'Финальный счёт: ' + state.score, 'Заново', () => {
+        state.score = 0; startRound(0); overlay.classList.add('hidden');
+      });
+    } else {
+      showOverlay('Раунд пройден', '+' + (100 + bonus) + ' (бонус ' + bonus + ' за энергию)', 'Дальше', () => {
+        startRound(state.round + 1); overlay.classList.add('hidden');
+      });
+    }
+  }
+
+  // ---------- Input ----------
+  function pos(e) {
+    const t = e.touches ? e.touches[0] : e;
+    return { x: t.clientX, y: t.clientY };
+  }
+  function onDown(e) {
+    e.preventDefault();
+    const p = pos(e);
+    state.finger.x = p.x; state.finger.y = p.y; state.finger.down = true;
+    // tap: catch target under finger (only if torch lit it)
+    for (const t of state.targets) {
+      if (t.dead) continue;
+      if (Math.hypot(t.x - p.x, t.y - p.y) < 26) {
+        if (t.fake) {
+          state.score = Math.max(0, state.score - 15);
+          hud.score.textContent = 'Score: ' + state.score;
+          blip(160, 0.18, 0.3, 'sawtooth');
+          banner('Ложная цель −15', 700);
+          t.dead = true;
+        } else if (t.lit) {
+          t.dead = true;
+          state.score += 10;
+          hud.score.textContent = 'Score: ' + state.score;
+          blip(800, 0.15, 0.3, 'sine', 1200);
+          const left = state.targets.filter(x => !x.dead && !x.fake).length;
+          if (left === 0) winRound();
+        }
+        break;
+      }
+    }
+  }
+  function onMove(e) {
+    e.preventDefault();
+    if (!state.finger.down) return;
+    const p = pos(e);
+    state.finger.x = p.x; state.finger.y = p.y;
+  }
+  function onUp(e) {
+    e.preventDefault();
+    state.finger.down = false;
+  }
+  canvas.addEventListener('touchstart', onDown, { passive: false });
+  canvas.addEventListener('touchmove', onMove, { passive: false });
+  canvas.addEventListener('touchend', onUp, { passive: false });
+  canvas.addEventListener('mousedown', onDown);
+  window.addEventListener('mousemove', (e) => { if (state.finger.down) { state.finger.x = e.clientX; state.finger.y = e.clientY; } });
+  window.addEventListener('mouseup', onUp);
+
+  // ---------- Loop ----------
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    if (state.running) update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt) {
+    const cfg = ROUND_CFG[Math.min(state.round, ROUND_CFG.length - 1)];
+    // torch follows finger with lerp
+    const t = state.torch;
+    t.on = state.finger.down && state.energy > 0;
+    if (t.on) {
+      t.x += (state.finger.x - t.x) * cfg.alpha;
+      t.y += (state.finger.y - t.y) * cfg.alpha;
+      state.energy = Math.max(0, state.energy - cfg.drain * dt);
+      if (state.energy <= 0) {
+        t.on = false;
+        blip(100, 0.4, 0.35, 'sine', 55);
+        banner('Энергия кончилась!', 900);
+      }
+    } else {
+      state.energy = Math.min(100, state.energy + 25 * dt);
+    }
+    flameSet(t.on ? 0.05 * (state.energy / 100) : 0);
+    // targets life
+    for (const g of state.targets) {
+      if (g.dead) continue;
+      if (g.lit) {
+        const age = (now_ms() - g.litAt) / 1000;
+        if (age > cfg.life) {
+          g.dead = true;
+          blip(2000, 0.05, 0.12, 'sine');
+        }
+      }
+      if (t.on && Math.hypot(g.x - t.x, g.y - t.y) < cfg.R) {
+        if (!g.lit && !g.dead) {
+          g.lit = true; g.litAt = now_ms();
+          blip(1200, 0.08, 0.2, 'sine');
+        }
+      }
+    }
+    hud.energyFill.style.width = state.energy + '%';
+  }
+  function now_ms() { return performance.now(); }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // dark background
+    ctx.fillStyle = '#04060c';
+    ctx.fillRect(0, 0, W, H);
+    if (!state.running && state.targets.length === 0) return;
+    const cfg = ROUND_CFG[Math.min(state.round, ROUND_CFG.length - 1)];
+    const t = state.torch;
+    // torch light
+    if (t.on) {
+      const g = ctx.createRadialGradient(t.x, t.y, 10, t.x, t.y, cfg.R);
+      g.addColorStop(0, 'rgba(255,190,110,0.30)');
+      g.addColorStop(0.7, 'rgba(255,160,70,0.12)');
+      g.addColorStop(1, 'rgba(255,140,50,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(t.x, t.y, cfg.R, 0, Math.PI * 2); ctx.fill();
+      // core
+      ctx.fillStyle = 'rgba(255,220,160,0.5)';
+      ctx.beginPath(); ctx.arc(t.x, t.y, 7 + Math.sin(now_ms() / 60) * 2, 0, Math.PI * 2); ctx.fill();
+    }
+    // targets
+    for (const s of state.targets) {
+      if (s.dead) continue;
+      const visible = t.on && Math.hypot(s.x - t.x, s.y - t.y) < cfg.R;
+      if (!visible) continue;
+      if (s.lit) {
+        const age = (now_ms() - s.litAt) / 1000;
+        const fade = Math.max(0, 1 - age / cfg.life);
+        const r = 9 + (1 - fade) * 6;
+        ctx.globalAlpha = 0.35 + fade * 0.65;
+        ctx.fillStyle = s.fake ? '#c05aff' : '#8ff0c8';
+        ctx.beginPath(); ctx.arc(s.x, s.y, r, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+        // ring timer
+        if (!s.fake) {
+          ctx.strokeStyle = 'rgba(143,240,200,' + (0.4 * fade) + ')';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, r + 6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * fade);
+          ctx.stroke();
+        }
+      } else {
+        // unlit target: dim flicker
+        ctx.globalAlpha = 0.5 + 0.2 * Math.sin(now_ms() / 120 + s.x);
+        ctx.fillStyle = s.fake ? 'rgba(192,90,255,0.8)' : 'rgba(230,240,255,0.8)';
+        ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
