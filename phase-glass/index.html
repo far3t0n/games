@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Фазовое стекло</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0a0f;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #e0e0e0;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px;
+  pointer-events: none;
+  z-index: 10;
+}
+#hud span {
+  background: rgba(10,10,15,0.7);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+#score { color: #4fc3f7; }
+#level { color: #a5d6a7; }
+#found { color: #ffab91; }
+#timer { color: #ffd54f; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  background: rgba(10,10,15,0.85);
+  z-index: 20;
+  pointer-events: none;
+  transition: opacity 0.3s;
+}
+#overlay.hidden { opacity: 0; }
+#overlay h1 { font-size: 26px; color: #4fc3f7; margin-bottom: 12px; letter-spacing: 2px; }
+#overlay p { font-size: 14px; color: #aaa; margin-bottom: 20px; text-align: center; padding: 0 20px; line-height: 1.5; }
+#overlay .final { font-size: 20px; color: #ffab91; margin-bottom: 20px; }
+#overlay button {
+  background: #4fc3f7; color: #0a0a0f; border: none;
+  padding: 12px 32px; font-size: 16px; font-family: monospace;
+  border-radius: 6px; cursor: pointer; letter-spacing: 1px;
+}
+#overlay button:active { background: #81d4fa; }
+#backlink { position: fixed; bottom: 10px; left: 12px; z-index: 15; font-size: 13px; }
+#backlink a { color: #555; text-decoration: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="score">SCORE: 0</span>
+  <span id="level">УР: 1</span>
+  <span id="found">ЗАМЕРЗЛО: 0/2</span>
+  <span id="timer">T: --</span>
+</div>
+<div id="overlay">
+  <h1>ФАЗОВОЕ СТЕКЛО</h1>
+  <p>Маятники качаются — но 2-4 из них ЗАМОРОЖЕНЫ:<br>
+     их угол не проходит через фазы (const + вибро-шум).<br>
+     Тапни по замороженным. Живые — только по фазам.</p>
+  <button id="startBtn">СТАРТ</button>
+</div>
+<a id="backlink" href="../">← games</a>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize);
+resize();
+
+// ── Audio ──
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep(freq, dur, gain, type) {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.value = freq;
+  g.gain.value = gain || 0.04;
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + dur);
+}
+function arpeggio(freqs) { freqs.forEach((f, i) => setTimeout(() => beep(f, 0.15, 0.06), i * 80)); }
+function gameoverSound() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(100, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.4);
+  g.gain.value = 0.1;
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.4);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.4);
+}
+
+// ── Game state ──
+const S = {
+  running: false,
+  score: 0,
+  level: 1,
+  pendulums: [],
+  foundCount: 0,
+  needed: 2,
+  timeLimit: 0, // 0 = no limit
+  timeLeft: 0,
+  time: 0,
+  lastFrame: 0,
+  f0: 1.0, // base frequency (rad/s), drifts on level 5+
+};
+
+// ── Level config ──
+function levelConfig(lv) {
+  return {
+    n:      Math.min(12 + (lv - 1) * 2, 20),
+    K:      lv <= 2 ? 2 : (lv <= 6 ? 3 : 4),
+    sigma:  lv <= 2 ? 5 : (lv <= 4 ? 3 : 2), // vibro noise deg
+    tLimit: lv <= 2 ? 0 : (lv <= 4 ? 30 : (lv <= 6 ? 40 : 45)),
+    drift:  lv >= 5 ? 0.10 : 0, // f0 drift fraction per 10s
+    slowDrift: lv >= 7, // some frozen have slow drift
+  };
+}
+
+function makePendulums(lv) {
+  const cfg = levelConfig(lv);
+  const pens = [];
+  const shuffled = [...Array(cfg.n).keys()].sort(() => Math.random() - 0.5);
+  const frozenIdx = shuffled.slice(0, cfg.K);
+
+  for (let i = 0; i < cfg.n; i++) {
+    const isFrozen = frozenIdx.includes(i);
+    // Position on screen: circular layout
+    const ang = (i / cfg.n) * Math.PI * 2 - Math.PI / 2;
+    const R = Math.min(W, H) * 0.38;
+    pens.push({
+      id: i,
+      cx: W / 2 + Math.cos(ang) * R,
+      cy: H / 2 + Math.sin(ang) * R,
+      f: 0.8 + Math.random() * 0.4, // 0.8-1.2 × f0
+      phase: Math.random() * Math.PI * 2,
+      baseAngle: Math.random() * Math.PI * 2, // frozen: const angle
+      slowDrift: isFrozen && cfg.slowDrift && Math.random() < 0.5, // level 7+: slow drift type
+      isFrozen: isFrozen,
+      marked: false,
+      sigma: cfg.sigma, // deg
+    });
+  }
+  return { pens, cfg };
+}
+
+function startGame() {
+  S.running = true;
+  S.score = 0;
+  S.level = 1;
+  S.time = 0;
+  startLevel();
+  document.getElementById('overlay').classList.add('hidden');
+  S.lastFrame = performance.now();
+  requestAnimationFrame(loop);
+}
+
+function startLevel() {
+  const { pens, cfg } = makePendulums(S.level);
+  S.pendulums = pens;
+  S.cfg = cfg;
+  S.needed = cfg.K;
+  S.foundCount = 0;
+  S.f0 = 1.0;
+  S.timeLimit = cfg.tLimit;
+  S.timeLeft = cfg.tLimit;
+  updateHUD();
+}
+
+function pendulumAngle(p, t) {
+  if (p.isFrozen) {
+    // Frozen: const + vibro noise (slow random walk, not time-dependent sine)
+    let a = p.baseAngle;
+    if (p.slowDrift) a += 0.01 * t; // slow drift type (level 7+)
+    // Vibro noise: smooth low-amplitude wobble (use a low-freq random component
+    // that is NOT locked to the global time — frozen stays "frozen" in phase)
+    a += (Math.sin(t * 0.13 * (p.id + 1) + p.id * 7.3) * 0.6 +
+          Math.sin(t * 0.07 * (p.id + 2) + p.id * 3.1) * 0.4) * (p.sigma / 57.3);
+    return a;
+  }
+  // Alive: passes through all phases
+  return p.baseAngle + 0.5 * Math.sin(p.f * S.f0 * t + p.phase);
+}
+
+function updateHUD() {
+  document.getElementById('score').textContent = 'SCORE: ' + S.score;
+  document.getElementById('level').textContent = 'УР: ' + S.level;
+  document.getElementById('found').textContent = 'ЗАМЕРЗЛО: ' + S.foundCount + '/' + S.needed;
+  document.getElementById('timer').textContent = S.timeLimit > 0 ? 'T: ' + Math.max(0, Math.ceil(S.timeLeft)) : 'T: --';
+}
+
+function tapAt(x, y) {
+  if (!S.running) return;
+  // Find nearest pendulum
+  let best = null, bestD = 28;
+  for (const p of S.pendulums) {
+    const a = pendulumAngle(p, S.time);
+    const bx = p.cx + Math.sin(a) * 24;
+    const by = p.cy - Math.cos(a) * 24;
+    const d = Math.hypot(x - bx, y - by);
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  if (!best || best.marked) return;
+  best.marked = true;
+
+  if (best.isFrozen) {
+    // Correct
+    S.foundCount++;
+    S.score += 50;
+    beep(800, 0.1, 0.06);
+    if (S.foundCount >= S.needed) {
+      // Level complete
+      const bonus = S.timeLimit > 0 ? Math.ceil(S.timeLeft) * 5 : 20;
+      S.score += bonus;
+      arpeggio([400, 600, 800]);
+      S.level++;
+      if (S.level > 8) { gameComplete(); return; }
+      setTimeout(() => startLevel(), 800);
+    }
+  } else {
+    // Wrong
+    S.score = Math.max(0, S.score - 30);
+    beep(150, 0.15, 0.05, 'sawtooth');
+    setTimeout(() => { best.marked = false; }, 600);
+  }
+  updateHUD();
+}
+
+function gameComplete() {
+  S.running = false;
+  const ov = document.getElementById('overlay');
+  ov.innerHTML = '<h1>ПОБЕДА!</h1><p class="final">SCORE: ' + S.score + '</p><button onclick="startGame()">ЕЩЁ</button>';
+  ov.classList.remove('hidden');
+}
+
+function gameOver() {
+  S.running = false;
+  const ov = document.getElementById('overlay');
+  ov.innerHTML = '<h1>ЗАМОРОЖЕНО</h1><p class="final">SCORE: ' + S.score + '</p><p>Время вышло — замороженные не найдены.</p><button onclick="startGame()">ЕЩЁ</button>';
+  ov.classList.remove('hidden');
+  gameoverSound();
+}
+
+// ── Drawing ──
+function draw() {
+  ctx.fillStyle = '#0a0a0f';
+  ctx.fillRect(0, 0, W, H);
+
+  for (const p of S.pendulums) {
+    const a = pendulumAngle(p, S.time);
+    const bx = p.cx + Math.sin(a) * 24;
+    const by = p.cy - Math.cos(a) * 24;
+
+    let color;
+    if (p.marked) color = p.isFrozen ? '#a5d6a7' : '#ffab91';
+    else if (p.isFrozen) color = '#3a3a4a'; // frozen look similar to alive (subtle)
+    else color = '#5a6a7a';
+
+    // Arm
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(p.cx, p.cy);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+
+    // Pivot
+    ctx.fillStyle = '#333';
+    ctx.beginPath();
+    ctx.arc(p.cx, p.cy, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Bob
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(bx, by, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (p.marked) {
+      ctx.strokeStyle = p.isFrozen ? '#a5d6a7' : '#ffab91';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(bx, by, 12, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+}
+
+function loop(now) {
+  if (!S.running) return;
+  const dt = Math.min((now - S.lastFrame) / 1000, 0.05);
+  S.lastFrame = now;
+  S.time += dt;
+
+  // f0 drift (level 5+): alive pendulums' period changes, frozen don't
+  if (S.cfg.drift > 0) {
+    S.f0 = 1.0 + S.cfg.drift * Math.sin(S.time / 10);
+  }
+
+  // Timer
+  if (S.timeLimit > 0) {
+    S.timeLeft -= dt;
+    if (S.timeLeft <= 0) { updateHUD(); draw(); gameOver(); return; }
+  }
+
+  updateHUD();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ── Input ──
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  initAudio();
+  const t = e.touches[0];
+  tapAt(t.clientX, t.clientY);
+}, { passive: false });
+canvas.addEventListener('mousedown', (e) => { initAudio(); tapAt(e.clientX, e.clientY); });
+document.getElementById('startBtn').addEventListener('click', () => { initAudio(); startGame(); });
+window.startGame = startGame;
+</script>
+</body>
+</html>
