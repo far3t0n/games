@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Фазовая решётка — phase-lattice</title>
+<style>
+  :root { --bg:#0b0e14; --fg:#cfd6e4; --accent:#5eead4; --dim:#3a4356; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; user-select:none; }
+  #hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; padding:12px 16px; font-size:14px; z-index:5; pointer-events:none; }
+  #hud .score { color:var(--accent); font-weight:600; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  svg { display:block; }
+  #overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(11,14,20,.92); z-index:10; text-align:center; padding:24px; }
+  #overlay h1 { font-size:22px; margin-bottom:12px; color:var(--accent); }
+  #overlay p { font-size:14px; line-height:1.6; max-width:320px; color:var(--fg); }
+  #overlay button { margin-top:20px; background:var(--accent); color:#0b0e14; border:none; border-radius:8px; padding:12px 28px; font-size:16px; font-weight:600; cursor:pointer; }
+  #overlay .hint { font-size:12px; color:var(--dim); margin-top:14px; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>Уровень <span id="lvl">1</span></span>
+  <span class="score">Счёт <span id="score">0</span></span>
+</div>
+<div id="wrap"><svg id="cv"></svg></div>
+<div id="overlay">
+  <h1>Фазовая решётка</h1>
+  <p>Решётка маятников. <b>2-3 маятника заморожены</b> — стоят в случайной фазе, пока остальные качаются.<br><br>Тап по замороженному — +1. Тап по живому — <b>−5</b>.<br>Найди всех замороженных, чтобы пройти уровень.</p>
+  <button id="start">Начать</button>
+  <div class="hint">Чем выше уровень — тем ближе частоты и тем дольше период</div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+"use strict";
+const N = 16;
+const svg = document.getElementById('cv');
+const NS = 'http://www.w3.org/2000/svg';
+let W, H, cx, cy, R, nodes = [], frozen = [];
+let level = 1, score = 0, found = 0, running = false;
+let startT = 0;
+
+// ---------- audio ----------
+let actx = null;
+function audio() { if (!actx) actx = new (window.AudioContext||window.webkitAudioContext)(); return actx; }
+function beep(freq, dur, gain, type) {
+  const a = audio();
+  const o = a.createOscillator(), g = a.createGain();
+  o.type = type||'sine'; o.frequency.value = freq;
+  g.gain.setValueAtTime(gain, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(); o.stop(a.currentTime + dur);
+}
+const sndHit  = () => beep(520, .18, .25, 'sine');
+const sndMiss = () => { beep(140, .3, .3, 'sawtooth'); };
+const sndClear= () => { beep(440,.12,.2); setTimeout(()=>beep(660,.12,.2),110); setTimeout(()=>beep(880,.25,.22),220); };
+
+// ---------- setup ----------
+function sizeSvg() {
+  W = window.innerWidth; H = window.innerHeight;
+  svg.setAttribute('width', W); svg.setAttribute('height', H);
+  cx = W/2; cy = H/2;
+  R = Math.min(W, H) * 0.38;
+}
+window.addEventListener('resize', () => { sizeSvg(); buildNodes(); });
+
+function levelParams(lv) {
+  // period grows, frequency band narrows as level rises
+  const period = 2.6 + lv * 0.55;          // seconds
+  const band   = Math.max(0.06, 0.30 - lv*0.02); // relative freq spread
+  const frozenN = lv < 3 ? 2 : 3;
+  return { period, band, frozenN };
+}
+
+function buildNodes() {
+  svg.innerHTML = '';
+  nodes = []; frozen = [];
+  const { period, band, frozenN } = levelParams(level);
+  const baseF = 1/period;
+  const pick = new Set();
+  while (pick.size < frozenN) pick.add(Math.floor(Math.random()*N));
+
+  for (let i=0; i<N; i++) {
+    const ang = (i/N) * 2*Math.PI - Math.PI/2;
+    const px = cx + R*Math.cos(ang);
+    const py = cy + R*Math.sin(ang);
+    const g = document.createElementNS(NS,'g');
+    const isFrozen = pick.has(i);
+    const f = isFrozen ? 0 : baseF * (1 + (Math.random()*2-1)*band);
+    const phase0 = isFrozen ? Math.random()*2*Math.PI - Math.PI/2 : Math.random()*2*Math.PI;
+    const circle = document.createElementNS(NS,'circle');
+    const r = Math.max(20, Math.min(30, W*0.05));
+    circle.setAttribute('cx', px); circle.setAttribute('cy', py);
+    circle.setAttribute('r', r);
+    circle.setAttribute('fill', 'rgba(94,234,212,0.06)');
+    circle.setAttribute('stroke', 'var(--accent)');
+    circle.setAttribute('stroke-width', '1');
+    g.appendChild(circle);
+    // pendulum bob: a dot on a radius line
+    const line = document.createElementNS(NS,'line');
+    line.setAttribute('x1', px); line.setAttribute('y1', py);
+    line.setAttribute('stroke', 'var(--dim)'); line.setAttribute('stroke-width','1.5');
+    g.appendChild(line);
+    const bob = document.createElementNS(NS,'circle');
+    bob.setAttribute('r', Math.max(6, r*0.28));
+    bob.setAttribute('fill', 'var(--accent)');
+    g.appendChild(bob);
+    svg.appendChild(g);
+    nodes.push({ g, line, bob, px, py, r, f, phase0, isFrozen, ang, cleared:false });
+    if (isFrozen) frozen.push(nodes[i]);
+  }
+  found = 0;
+  startT = performance.now()/1000;
+}
+
+function render(t) {
+  for (const nd of nodes) {
+    const th = nd.isFrozen ? nd.phase0 : nd.phase0 + 2*Math.PI*nd.f*(t - startT);
+    const bx = nd.px + (nd.r-6)*Math.cos(th);
+    const by = nd.py + (nd.r-6)*Math.sin(th);
+    nd.bob.setAttribute('cx', bx); nd.bob.setAttribute('cy', by);
+    nd.line.setAttribute('x2', bx); nd.line.setAttribute('y2', by);
+    if (nd.cleared) {
+      nd.bob.setAttribute('fill','#22c55e');
+      nd.bob.setAttribute('opacity','0.35');
+    }
+  }
+}
+
+function loop() {
+  if (!running) return;
+  render(performance.now()/1000);
+  requestAnimationFrame(loop);
+}
+
+// ---------- input ----------
+function onPointer(e) {
+  if (!running) return;
+  const rect = svg.getBoundingClientRect();
+  const x = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
+  const y = (e.touches ? e.touches[0].clientY : e.clientY) - rect.top;
+  let hit = null;
+  for (const nd of nodes) {
+    const dx = x-nd.px, dy = y-nd.py;
+    if (dx*dx + dy*dy <= (nd.r+10)*(nd.r+10)) { hit = nd; break; }
+  }
+  if (!hit || hit.cleared) return;
+  if (hit.isFrozen) {
+    hit.cleared = true; found++;
+    score += 10; sndHit();
+    if (found === frozen.length) levelClear();
+  } else {
+    score = Math.max(0, score-5); sndMiss();
+  }
+  document.getElementById('score').textContent = score;
+}
+svg.addEventListener('pointerdown', onPointer);
+svg.addEventListener('touchstart', e => { e.preventDefault(); onPointer(e); }, {passive:false});
+
+function levelClear() {
+  running = false;
+  sndClear();
+  const bonus = 20;
+  score += bonus;
+  document.getElementById('score').textContent = score;
+  document.getElementById('lvl').textContent = level+1;
+  setTimeout(() => { level++; buildNodes(); running = true; loop(); }, 1400);
+}
+
+document.getElementById('start').addEventListener('click', () => {
+  audio();
+  document.getElementById('overlay').classList.add('hidden');
+  level = 1; score = 0; found = 0;
+  document.getElementById('lvl').textContent = 1;
+  document.getElementById('score').textContent = 0;
+  sizeSvg(); buildNodes();
+  running = true; loop();
+});
+
+sizeSvg();
+</script>
+</body>
+</html>
