@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🎶 Хор — choir</title>
+<style>
+:root { --bg:#060810; --panel:#0d1020; --accent:#5eead4; --accent2:#f472b6; --warn:#facc15; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; user-select:none; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(6,8,16,.92), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#mistakes b { color:var(--accent2); }
+#hint { position:fixed; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--dim); z-index:5; pointer-events:none; padding:0 16px; }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(6,8,16,.94); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:28px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:400px; line-height:1.55; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#060810; border:none; padding:12px 36px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:20px; color:var(--warn); margin-bottom:10px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span>голоса <b id="vcount">12</b></span>
+  <span id="mistakes">ошибки <b>0/5</b></span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<div id="hint">слушай хор: 1–3 голоса поют чуть иначе — тапни по их кольцу</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>🎶 Хор</h1>
+  <div id="final"></div>
+  <p id="desc">N голосов поют почти в унисон. 1–3 «ложных» отклоняются по тону — внутри шума, не заметно. Зрение почти не поможет: вся информация в слухе. Услышь, кто не в лад, и тапни его кольцо. Хор меняется каждые несколько секунд — слушай заново.</p>
+  <button id="start">Играть (включи звук)</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+'use strict';
+var cv = document.getElementById('cv');
+var ctx = cv.getContext('2d');
+var hudLvl = document.getElementById('lvl');
+var hudVcount = document.getElementById('vcount');
+var hudMistakes = document.getElementById('mistakes');
+var hudScore = document.getElementById('score');
+var overlay = document.getElementById('overlay');
+var finalEl = document.getElementById('final');
+var descEl = document.getElementById('desc');
+var startBtn = document.getElementById('start');
+
+var W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Audio ----------
+var AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); return AC; }
+function now() { return audio().currentTime; }
+function beep(f, t0, dur, gain, type) {
+  var a = audio();
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(f, t0);
+  g.gain.setValueAtTime(gain, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(a.destination);
+  o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function sfxCatch() { var t = now(); beep(900, t, 0.08, 0.06); beep(1350, t + 0.03, 0.1, 0.04); }
+function sfxMiss() { var t = now(); beep(200, t, 0.12, 0.06, 'sawtooth'); beep(213, t, 0.12, 0.06, 'sawtooth'); }
+function sfxSwap() {
+  var a = audio();
+  var o = a.createOscillator(), g = a.createGain(), f = a.createBiquadFilter();
+  f.type = 'bandpass';
+  f.frequency.setValueAtTime(400, now());
+  f.frequency.exponentialRampToValueAtTime(1600, now() + 0.25);
+  g.gain.setValueAtTime(0.05, now());
+  g.gain.exponentialRampToValueAtTime(0.0001, now() + 0.3);
+  o.type = 'sawtooth'; o.frequency.value = 500;
+  o.connect(f).connect(g).connect(a.destination);
+  o.start(); o.stop(now() + 0.35);
+}
+function sfxOver() {
+  var a = audio(), t = now();
+  var o = a.createOscillator(), g = a.createGain();
+  o.frequency.setValueAtTime(120, t);
+  o.frequency.exponentialRampToValueAtTime(60, t + 0.4);
+  g.gain.setValueAtTime(0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+  o.connect(g).connect(a.destination);
+  o.start(t); o.stop(t + 0.5);
+}
+function sfxArp() { var t = now(); [400, 600, 800].forEach(function (f, i) { beep(f, t + i * 0.07, 0.1, 0.05); }); }
+
+// ---------- Game ----------
+var LVL = [
+  { N: 12, eps: 0.06, sigma: 0.03, fakes: 1, T: 12, drift: 0, mask: false },
+  { N: 12, eps: 0.06, sigma: 0.03, fakes: 1, T: 12, drift: 0, mask: false },
+  { N: 16, eps: 0.04, sigma: 0.04, fakes: 2, T: 9, drift: 0, mask: false },
+  { N: 16, eps: 0.04, sigma: 0.04, fakes: 2, T: 9, drift: 0, mask: false },
+  { N: 20, eps: 0.03, sigma: 0.045, fakes: 2, T: 8, drift: 0.008, mask: false },
+  { N: 20, eps: 0.03, sigma: 0.045, fakes: 3, T: 7, drift: 0.008, mask: false },
+  { N: 20, eps: 0.025, sigma: 0.05, fakes: 3, T: 6, drift: 0.01, mask: true },
+  { N: 20, eps: 0.025, sigma: 0.05, fakes: 3, T: 6, drift: 0.012, mask: true }
+];
+var PENT = [0, 2, 4, 7, 9, 12, 14, 16];
+var voices = [];
+var level = 0, score = 0, mistakes = 0, running = false;
+var swapTimer = 0, centerF = 300, driftDir = 1;
+var fakesLeft = 0;
+var lastFrame = 0;
+
+function spawnVoices() {
+  var cfg = LVL[level];
+  var a = audio();
+  voices.forEach(function (v) { try { v.osc.stop(); } catch (e) {} });
+  voices = [];
+  centerF = 260 + Math.random() * 80;
+  var N = cfg.N, fakes = cfg.fakes;
+  var idx = new Set();
+  while (idx.size < fakes) idx.add(Math.floor(Math.random() * N));
+  var maskIdx = -1;
+  if (cfg.mask) {
+    var cands = [];
+    for (var i = 0; i < N; i++) if (!idx.has(i)) cands.push(i);
+    maskIdx = cands[Math.floor(Math.random() * cands.length)];
+  }
+  for (var i = 0; i < N; i++) {
+    var semi = PENT[Math.floor(Math.random() * PENT.length)];
+    var f = centerF * Math.pow(2, semi / 12) * (1 + (Math.random() * 2 - 1) * cfg.sigma * 0.5);
+    var fake = idx.has(i);
+    var eps = 0;
+    if (fake) eps = cfg.eps * (Math.random() < 0.5 ? -1 : 1);
+    if (i === maskIdx) eps = 0.005;
+    f = f * (1 + eps);
+    var o = a.createOscillator(), g = a.createGain();
+    o.type = 'sine';
+    o.frequency.value = f;
+    g.gain.value = 0.015 + Math.random() * 0.006;
+    o.connect(g).connect(a.destination);
+    o.start();
+    var x = 60 + Math.random() * (W - 120);
+    var y = 90 + Math.random() * (H - 180);
+    voices.push({ f: f, fake: fake, x: x, y: y, osc: o, gain: g, ring: 14, ringFlash: 0, dead: false });
+  }
+  fakesLeft = fakes;
+  swapTimer = cfg.T;
+  hudLvl.textContent = level + 1;
+  hudVcount.textContent = N;
+}
+
+function updateHud() {
+  hudScore.textContent = score;
+  hudMistakes.innerHTML = 'ошибки <b>' + mistakes + '/5</b>';
+}
+
+function tapAt(px, py) {
+  if (!running) return;
+  var hit = null, best = 44;
+  for (var i = 0; i < voices.length; i++) {
+    var v = voices[i];
+    if (v.dead) continue;
+    var d = Math.hypot(px - v.x, py - v.y);
+    if (d < best) { best = d; hit = v; }
+  }
+  if (!hit) return;
+  hit.ringFlash = 1;
+  if (hit.fake) {
+    hit.dead = true;
+    hit.deadAt = performance.now();
+    hit.gain.gain.setTargetAtTime(0.0001, now(), 0.05);
+    score += 100;
+    sfxCatch();
+    fakesLeft--;
+    if (fakesLeft <= 0) {
+      sfxArp();
+      setTimeout(function () {
+        score += 50;
+        if (level < LVL.length - 1) { level++; spawnVoices(); sfxSwap(); }
+        else endGame(true);
+        updateHud();
+      }, 500);
+    }
+  } else {
+    mistakes++;
+    score = Math.max(0, score - 40);
+    sfxMiss();
+    if (mistakes >= 5) endGame(false);
+  }
+  updateHud();
+}
+
+function endGame(won) {
+  running = false;
+  sfxOver();
+  voices.forEach(function (v) { try { v.osc.stop(); } catch (e) {} });
+  finalEl.style.display = 'block';
+  finalEl.textContent = won ? '🏆 Все голоса пойманы! Счёт: ' + score : 'Хор распался. Счёт: ' + score;
+  descEl.textContent = won ? 'Ложные голоса замолкли — хор спокоен.' : '5 ошибок, и тишина.';
+  startBtn.textContent = 'Ещё раз';
+  overlay.style.display = 'flex';
+}
+
+cv.addEventListener('pointerdown', function (e) { tapAt(e.clientX, e.clientY); });
+
+startBtn.addEventListener('click', function () {
+  var a = audio();
+  if (a.state === 'suspended') a.resume();
+  level = 0; score = 0; mistakes = 0;
+  overlay.style.display = 'none';
+  finalEl.style.display = 'none';
+  running = true;
+  spawnVoices();
+  sfxSwap();
+  updateHud();
+  lastFrame = performance.now();
+  requestAnimationFrame(loop);
+});
+
+function loop(t) {
+  if (!running) return;
+  var dt = Math.min((t - lastFrame) / 1000, 0.05);
+  lastFrame = t;
+  var cfg = LVL[level];
+
+  swapTimer -= dt;
+  if (swapTimer <= 0 && fakesLeft > 0) {
+    spawnVoices();
+    sfxSwap();
+  }
+
+  if (cfg.drift > 0) {
+    centerF += cfg.drift * driftDir * centerF * dt;
+    if (centerF > 380) driftDir = -1;
+    if (centerF < 220) driftDir = 1;
+    for (var i = 0; i < voices.length; i++) {
+      var v = voices[i];
+      if (v.dead) continue;
+      var rel = v.f / centerF;
+      v.osc.frequency.setTargetAtTime(centerF * rel, now(), 0.05);
+    }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  for (var i = 0; i < voices.length; i++) {
+    var v = voices[i];
+    var r = v.ring, alpha = 0.35;
+    if (v.dead) {
+      var age = (performance.now() - v.deadAt) / 400;
+      if (age < 1) { r = v.ring * (1 + age * 1.5); alpha = 0.35 * (1 - age); }
+      else continue;
+    }
+    if (v.ringFlash > 0) { r = v.ring * (1 + v.ringFlash * 0.6); v.ringFlash = Math.max(0, v.ringFlash - dt * 4); }
+    ctx.beginPath();
+    ctx.arc(v.x, v.y, r, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(94,234,212,' + alpha + ')';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(v.x, v.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(94,234,212,' + (alpha * 0.8) + ')';
+    ctx.fill();
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
