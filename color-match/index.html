@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🎨 Color Match</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎨</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#score { text-align:center; font-size:28px; color:var(--acc); margin-bottom:4px; font-weight:bold; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:#888; min-height:20px; }
+.grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
+.cell { width:100%; aspect-ratio:1; border-radius:12px; border:3px solid transparent; cursor:pointer; transition:transform 0.15s ease, border-color 0.2s ease, opacity 0.3s ease; outline:none; position:relative; }
+.cell:active { transform:scale(0.95); }
+.cell.selected { border-color:#fff; transform:scale(1.05); }
+.cell.matched { opacity:0.3; animation:matchAnim 0.4s ease-out; }
+.cell.wrong { animation:wrongAnim 0.3s ease-out; }
+@keyframes matchAnim { 0%{transform:scale(1)} 50%{transform:scale(1.15)} 100%{transform:scale(1)} }
+@keyframes wrongAnim { 0%,100%{transform:translateX(0)} 25%{transform:translateX(-6px)} 75%{transform:translateX(6px)} }
+.timer { text-align:center; font-size:14px; color:#666; margin-top:8px; }
+.combo { text-align:center; font-size:14px; color:#ff6b6b; margin-top:4px; min-height:20px; }
+.btn { display:block; width:100%; padding:12px; margin-top:14px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🎨 Color Match</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="status">Найди пары одинакового цвета!</div>
+    <div class="grid" id="grid"></div>
+    <div class="combo" id="combo"></div>
+    <div class="timer" id="timer"></div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const grid = document.getElementById('grid');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+const timerEl = document.getElementById('timer');
+const comboEl = document.getElementById('combo');
+const startBtn = document.getElementById('start');
+
+const COLORS = ['#ff4444','#44ff44','#4444ff','#ffff44','#ff44ff','#44ffff','#ff8800','#8800ff'];
+let score = 0, timeLeft = 30, running = false, timer = null;
+let selected = null, combo = 0;
+
+function pickColors() {
+  // Pick 2 colors, each appearing twice = 4 cells
+  const shuffled = [...COLORS].sort(() => Math.random() - 0.5);
+  return [shuffled[0], shuffled[0], shuffled[1], shuffled[1]];
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function buildGrid() {
+  grid.innerHTML = '';
+  const colors = shuffle(pickColors());
+  for (let i = 0; i < 4; i++) {
+    const cell = document.createElement('button');
+    cell.className = 'cell';
+    cell.style.background = colors[i];
+    cell.dataset.color = colors[i];
+    cell.addEventListener('click', () => onTap(cell));
+    grid.appendChild(cell);
+  }
+}
+
+function onTap(cell) {
+  if (!running) return;
+  if (cell.classList.contains('matched')) return;
+  
+  if (!selected) {
+    selected = cell;
+    cell.classList.add('selected');
+    return;
+  }
+  
+  if (selected === cell) {
+    cell.classList.remove('selected');
+    selected = null;
+    return;
+  }
+  
+  if (selected.dataset.color === cell.dataset.color) {
+    // Match!
+    selected.classList.remove('selected');
+    selected.classList.add('matched');
+    cell.classList.add('matched');
+    score += (combo >= 2 ? 3 : 1);
+    combo++;
+    comboEl.textContent = combo >= 2 ? '🔥 x' + combo : '';
+    scoreEl.textContent = score;
+    selected = null;
+    
+    // Check if all matched
+    const remaining = grid.querySelectorAll('.cell:not(.matched)').length;
+    if (remaining === 0) {
+      setTimeout(() => {
+        buildGrid();
+        combo = 0;
+        comboEl.textContent = '';
+      }, 400);
+    }
+  } else {
+    // Wrong
+    combo = 0;
+    comboEl.textContent = '';
+    selected.classList.add('wrong');
+    cell.classList.add('wrong');
+    setTimeout(() => {
+      selected.classList.remove('selected', 'wrong');
+      cell.classList.remove('wrong');
+    }, 300);
+    selected = null;
+  }
+}
+
+function tick() {
+  timeLeft--;
+  timerEl.textContent = '⏱ ' + timeLeft + 'с';
+  if (timeLeft <= 0) stop();
+}
+
+function start() {
+  score = 0; timeLeft = 30; combo = 0; running = true;
+  scoreEl.textContent = '0';
+  statusEl.textContent = 'Найди пары! 30 сек';
+  comboEl.textContent = '';
+  timerEl.textContent = '⏱ 30с';
+  buildGrid();
+  startBtn.textContent = 'Ещё раз';
+  timer = setInterval(tick, 1000);
+}
+
+function stop() {
+  running = false;
+  clearInterval(timer);
+  statusEl.textContent = 'Конец! Счёт: ' + score;
+  timerEl.textContent = '';
+  comboEl.textContent = '';
+}
+
+startBtn.addEventListener('click', start);
+buildGrid();
+</script>
+</body>
+</html>
