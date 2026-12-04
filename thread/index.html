@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a0e14">
+<title>Виток — thread</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; overflow:hidden; background:#0a0e14; color:#c8d3e0;
+    font-family:'SF Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace; }
+  #wrap { position:fixed; inset:0; display:flex; flex-direction:column; }
+  #hud { display:flex; justify-content:space-between; align-items:center;
+    padding:10px 14px; font-size:14px; letter-spacing:.5px; gap:8px; }
+  #hud .lbl { color:#5a6b80; font-size:11px; text-transform:uppercase; }
+  #hud .val { color:#e8f0fa; font-size:16px; font-weight:600; }
+  #hud .col { display:flex; flex-direction:column; align-items:center; gap:2px; }
+  #hud .err { color:#ff5d6c; }
+  #cv { flex:1; width:100%; display:block; touch-action:manipulation; cursor:pointer; }
+  #start, #over { position:absolute; inset:0; display:flex; flex-direction:column;
+    justify-content:center; align-items:center; gap:18px; background:rgba(8,11,17,.92);
+    backdrop-filter:blur(3px); z-index:5; padding:24px; text-align:center; }
+  #start h1, #over h1 { font-size:34px; color:#e8f0fa; letter-spacing:3px; }
+  #start h1 span, #over h1 span { color:#4dd0a7; }
+  .sub { color:#5a6b80; font-size:13px; max-width:340px; line-height:1.6; }
+  .btn { margin-top:8px; padding:12px 30px; font-size:15px; letter-spacing:1px;
+    background:linear-gradient(135deg,#123a2e,#0d2b22); color:#4dd0a7;
+    border:1px solid #1e5c48; border-radius:8px; cursor:pointer; font-family:inherit;
+    transition:transform .1s, box-shadow .2s; }
+  .btn:active { transform:scale(.96); }
+  .btn:hover { box-shadow:0 0 18px rgba(77,208,167,.25); }
+  .stats { color:#8fa3bd; font-size:14px; line-height:1.9; }
+  .stats b { color:#e8f0fa; }
+  .hidden { display:none !important; }
+  #hint { position:absolute; bottom:10px; left:0; right:0; text-align:center;
+    font-size:11px; color:#3d4a5c; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="col"><span class="lbl">Уровень</span><span class="val" id="h-level">1</span></div>
+    <div class="col"><span class="lbl">Раунд</span><span class="val" id="h-round">1/5</span></div>
+    <div class="col"><span class="lbl">Ошибки</span><span class="val err" id="h-err">0/3</span></div>
+    <div class="col"><span class="lbl">Счёт</span><span class="val" id="h-score">0</span></div>
+  </div>
+  <canvas id="cv"></canvas>
+  <div id="hint">тап = перехват · лови момент, когда штрихи целевой пары совпадают</div>
+
+  <div id="start">
+    <h1>ВИ<span>ТОК</span></h1>
+    <div class="sub">N колец вращаются со своими скоростями. В начале раунда подсвечивается
+      <b>целевая пара</b>. Тапни, когда их штрихи совпадут по углу.
+      3 ошибки — конец. Чем точнее совпадение, тем больше очков.</div>
+    <button class="btn" id="b-start">ИГРАТЬ</button>
+  </div>
+
+  <div id="over" class="hidden">
+    <h1>ФИ<span>НИШ</span></h1>
+    <div class="stats" id="over-stats"></div>
+    <button class="btn" id="b-again">ЕЩЁ РАЗ</button>
+  </div>
+</div>
+<script src="games-nav.js"></script>
+<script src="thread.js"></script>
+</body>
+</html>
