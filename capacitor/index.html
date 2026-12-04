@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>⚡ Разряд — capacitor</title>
+<style>
+:root { --bg:#08090f; --panel:#101320; --accent:#7dd3fc; --accent2:#f0abfc; --warn:#facc15; --ok:#34d399; --bad:#f87171; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(8,9,15,.92), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#time { color:var(--warn); }
+#chargebar { position:fixed; top:46px; left:14px; right:14px; height:8px; background:rgba(255,255,255,.06); border-radius:6px; overflow:hidden; z-index:5; pointer-events:none; }
+#chargefill { height:100%; width:0%; background:linear-gradient(90deg, var(--accent), var(--accent2)); border-radius:6px; transition:width .08s linear; }
+#hint { position:fixed; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--dim); z-index:5; pointer-events:none; }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(8,9,15,.92); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:30px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:380px; line-height:1.6; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#08090f; border:none; padding:12px 40px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:22px; color:var(--warn); margin-bottom:12px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span id="time">90</span>
+  <span>кольца <b id="rings">0</b>/<b id="ringsT">3</b></span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<div id="chargebar"><div id="chargefill"></div></div>
+<div id="hint">тап = разряд · заряд изгибает траекторию · впиши каплю в кольца по спирали</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>⚡ Разряд</h1>
+  <div id="final"></div>
+  <p>Ионная капля в центре. Тап — разряд: импульс от центра к точке тапа (чем ближе тап, тем сильнее).
+  Капля скользит по инерции, а <b>заряд</b> копится со временем и <b>изгибает</b> её траекторию (круче = выше тон).
+  Впиши каплю в <b>кольца-конденсаторы</b> по спирали — каждое обнуляет заряд и даёт очки. Разряди все — победа.</p>
+  <button id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function(){
+"use strict";
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- Web Audio ----
+let AC=null, chargeOsc=null, chargeGain=null, humOsc=null, humGain=null;
+function audioInit(){
+  if(AC) return;
+  AC = new (window.AudioContext||window.webkitAudioContext)();
+  // continuous charge tone
+  chargeOsc = AC.createOscillator(); chargeOsc.type='sine';
+  chargeGain = AC.createGain(); chargeGain.gain.value=0.0;
+  chargeOsc.connect(chargeGain).connect(AC.destination);
+  chargeOsc.start();
+  // high-charge hum
+  humOsc = AC.createOscillator(); humOsc.type='sine'; humOsc.frequency.value=80;
+  humGain = AC.createGain(); humGain.gain.value=0.0;
+  humOsc.connect(humGain).connect(AC.destination);
+  humOsc.start();
+}
+function beep(freq, dur, type, vol){
+  if(!AC) return;
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type||'sine'; o.frequency.value=freq;
+  g.gain.value=vol||0.15;
+  o.connect(g).connect(AC.destination);
+  const t=AC.currentTime;
+  g.gain.setValueAtTime(g.gain.value,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  o.start(t); o.stop(t+dur);
+}
+function arpeggio(notes){
+  if(!AC) return;
+  notes.forEach((f,i)=> setTimeout(()=>beep(f,0.14,'triangle',0.16), i*60));
+}
+function setChargeSound(charge){
+  if(!AC) return;
+  // 200 -> 800 Hz by charge
+  chargeOsc.frequency.setTargetAtTime(200+charge*6, AC.currentTime, 0.03);
+  chargeGain.gain.setTargetAtTime(0.03+charge*0.0006, AC.currentTime, 0.05);
+  // hum above 80
+  humGain.gain.setTargetAtTime(charge>80 ? (charge-80)/20*0.12 : 0, AC.currentTime, 0.08);
+}
+
+// ---- Levels ----
+const LEVELS=[
+  {chargeRate:40, rings:3, radius:30, friction:0.98, time:90, moving:false, noise:0},
+  {chargeRate:40, rings:3, radius:30, friction:0.98, time:85, moving:false, noise:0},
+  {chargeRate:50, rings:4, radius:25, friction:0.97, time:75, moving:false, noise:0},
+  {chargeRate:50, rings:4, radius:25, friction:0.97, time:70, moving:false, noise:0},
+  {chargeRate:60, rings:4, radius:22, friction:0.96, time:60, moving:true,  noise:0},
+  {chargeRate:60, rings:4, radius:22, friction:0.96, time:55, moving:true,  noise:0},
+  {chargeRate:70, rings:5, radius:20, friction:0.95, time:45, moving:true,  noise:0.6},
+  {chargeRate:70, rings:5, radius:20, friction:0.95, time:40, moving:true,  noise:1.0},
+];
+
+// ---- State ----
+let game=null;
+function levelCfg(i){ return LEVELS[Math.min(i, LEVELS.length-1)]; }
+function newGame(level){
+  level = level||1;
+  const cfg = levelCfg(level-1);
+  const cx=W/2, cy=H/2;
+  // spiral rings
+  const rings=[];
+  const n=cfg.rings;
+  const span=Math.PI*1.6; // ~288deg
+  const inner=Math.min(W,H)*0.16;
+  const outer=Math.min(W,H)*0.42;
+  for(let k=0;k<n;k++){
+    const t = n===1?0.5:k/(n-1);
+    const ang = -Math.PI/2 + span*t + (Math.random()-0.5)*0.25;
+    const r = inner + (outer-inner)*t;
+    rings.push({
+      baseAng:ang, baseR:r,
+      x:cx+Math.cos(ang)*r, y:cy+Math.sin(ang)*r,
+      radius:cfg.radius, hit:false,
+      phase:Math.random()*Math.PI*2,
+      moveAmp: cfg.moving ? 12+Math.random()*10 : 0
+    });
+  }
+  return {
+    level, cfg,
+    drop:{x:cx,y:cy,vx:0,vy:0},
+    charge:0,
+    rings,
+    ringsTotal:n,
+    score:0,
+    time:cfg.time,
+    over:false,
+    won:false,
+    startT:performance.now(),
+    elapsed:0,
+    flash:0
+  };
+}
+
+// ---- Input ----
+function onTap(e){
+  if(!game||game.over) return;
+  audioInit();
+  if(AC && AC.state==='suspended') AC.resume();
+  const p = pt(e);
+  const cx=W/2, cy=H/2;
+  const dx=p.x-cx, dy=p.y-cy;
+  let dist=Math.hypot(dx,dy);
+  if(dist<2) dist=2;
+  // impulse: direction center->tap, strength ~ 1/distance
+  const strength = Math.min(6.5, 150/Math.max(dist,18));
+  game.drop.vx += (dx/dist)*strength;
+  game.drop.vy += (dy/dist)*strength;
+  game.flash=1;
+  beep(600+strength*120, 0.05, 'square', 0.14);
+}
+function pt(e){
+  const t = e.touches && e.touches[0] ? e.touches[0] : e;
+  return {x:t.clientX, y:t.clientY};
+}
+cv.addEventListener('touchstart', e=>{e.preventDefault(); onTap(e);},{passive:false});
+cv.addEventListener('mousedown', e=>{ onTap(e); });
+
+// ---- Physics ----
+function step(dt){
+  const g=game;
+  if(g.over) return;
+  g.elapsed += dt;
+  g.time -= dt;
+  if(g.time<=0){ g.time=0; endLevel(false); return; }
+  // last 10s ticks
+  if(g.time<=10 && Math.floor(g.time+dt)!==Math.floor(g.time)) beep(1000,0.02,'square',0.08);
+
+  // charge accumulates
+  g.charge = Math.min(100, g.charge + g.cfg.chargeRate*dt);
+
+  const d=g.drop;
+  // charge = curvature of trajectory. Apply a perpendicular force (turning)
+  // proportional to charge and speed -> the higher the charge, the tighter the curve.
+  const sp = Math.hypot(d.vx,d.vy);
+  if(sp>0.02){
+    const curve = g.charge*0.0016; // turning strength
+    // perpendicular (left) direction
+    const px = -d.vy/sp, py = d.vx/sp;
+    d.vx += px*sp*curve*dt*60;
+    d.vy += py*sp*curve*dt*60;
+  }
+  // noise (high levels)
+  if(g.cfg.noise>0){
+    d.vx += (Math.random()-0.5)*g.cfg.noise*dt*10;
+    d.vy += (Math.random()-0.5)*g.cfg.noise*dt*10;
+  }
+  // friction
+  d.vx *= Math.pow(g.cfg.friction, dt*60);
+  d.vy *= Math.pow(g.cfg.friction, dt*60);
+  d.x += d.vx*dt*60;
+  d.y += d.vy*dt*60;
+
+  // moving rings drift along spiral
+  for(const r of g.rings){
+    if(r.moveAmp>0 && !r.hit){
+      r.phase += dt*0.5;
+      r.x = W/2 + Math.cos(r.baseAng)*r.baseR + Math.cos(r.phase)*r.moveAmp;
+      r.y = H/2 + Math.sin(r.baseAng)*r.baseR + Math.sin(r.phase)*r.moveAmp;
+    }
+  }
+
+  // ring collisions: entering a (not-yet-hit) ring discharges
+  for(let i=0;i<g.rings.length;i++){
+    const r=g.rings[i];
+    if(r.hit) continue;
+    // allow hitting rings in any order? Task: "вписать каплю в N колец по спирали".
+    // We accept rings in spiral order (index order) to keep the brain challenge.
+    const expected = g.rings.filter(x=>x.hit).length;
+    if(i!==expected) continue; // must hit in order
+    const dd=Math.hypot(d.x-r.x, d.y-r.y);
+    if(dd < r.radius){
+      r.hit=true;
+      const bonus = 1 + g.charge/100;
+      g.score += Math.round(50*bonus);
+      g.charge=0; // discharge
+      g.flash=0.6;
+      arpeggio([600,800,1000,700,900,1100].slice(0,3));
+      // friction improves (less friction) on next
+      g.cfg.friction = Math.max(0.9, g.cfg.friction-0.005);
+      if(g.rings.every(x=>x.hit)){
+        // win
+        const bonusX = g.elapsed<20 ? 2 : 1;
+        g.score = Math.round(g.score*bonusX);
+        endLevel(true);
+      }
+    }
+  }
+
+  // out of bounds -> penalty
+  const m=8;
+  if(d.x<m||d.x>W-m||d.y<m||d.y>H-m){
+    g.score = Math.max(0, g.score-10);
+    beep(100,0.15,'sawtooth',0.18);
+    // reflect back toward center softly
+    if(d.x<m) d.vx=Math.abs(d.vx)*0.5+0.5;
+    if(d.x>W-m) d.vx=-Math.abs(d.vx)*0.5-0.5;
+    if(d.y<m) d.vy=Math.abs(d.vy)*0.5+0.5;
+    if(d.y>H-m) d.vy=-Math.abs(d.vy)*0.5-0.5;
+    d.x=Math.max(m,Math.min(W-m,d.x));
+    d.y=Math.max(m,Math.min(H-m,d.y));
+  }
+
+  setChargeSound(g.charge);
+  g.flash = Math.max(0, g.flash - dt*3);
+  updateHUD();
+}
+
+function endLevel(won){
+  const g=game;
+  g.over=true; g.won=won;
+  if(AC){ chargeGain.gain.setTargetAtTime(0,AC.currentTime,0.05); humGain.gain.setTargetAtTime(0,AC.currentTime,0.05); }
+  const final=document.getElementById('final');
+  const lvlName = won ? 'Уровень пройден!' : 'Время вышло';
+  final.textContent = lvlName + '  ·  счёт: ' + g.score;
+  final.style.display='block';
+  final.style.color = won ? 'var(--ok)' : 'var(--bad)';
+  const ov=document.getElementById('overlay');
+  const btn=document.getElementById('start');
+  btn.textContent = won ? 'Дальше' : 'Заново';
+  ov.style.display='flex';
+  if(won){
+    // advance to next level on continue
+    g._next = g.level+1;
+  }
+}
+
+function updateHUD(){
+  document.getElementById('lvl').textContent=game.level;
+  document.getElementById('time').textContent=Math.ceil(game.time);
+  document.getElementById('rings').textContent=game.rings.filter(r=>r.hit).length;
+  document.getElementById('ringsT').textContent=game.ringsTotal;
+  document.getElementById('score').textContent=game.score;
+  document.getElementById('chargefill').style.width=game.charge+'%';
+}
+
+// ---- Render ----
+function render(){
+  const g=game;
+  ctx.clearRect(0,0,W,H);
+  // bg subtle radial
+  const grad=ctx.createRadialGradient(W/2,H/2,10,W/2,H/2,Math.max(W,H)*0.7);
+  grad.addColorStop(0,'rgba(30,40,70,.25)');
+  grad.addColorStop(1,'rgba(8,9,15,0)');
+  ctx.fillStyle=grad; ctx.fillRect(0,0,W,H);
+
+  const hitCount = g.rings.filter(r=>r.hit).length;
+  // rings
+  g.rings.forEach((r,i)=>{
+    const isNext = (i===hitCount && !r.hit);
+    const done = r.hit;
+    ctx.beginPath();
+    ctx.arc(r.x,r.y,r.radius,0,Math.PI*2);
+    if(done){
+      ctx.strokeStyle='rgba(52,211,153,.9)';
+      ctx.lineWidth=3;
+      ctx.stroke();
+      ctx.fillStyle='rgba(52,211,153,.12)';
+      ctx.fill();
+    } else if(isNext){
+      ctx.strokeStyle='var(--accent)'.replace('var(--accent)','#7dd3fc');
+      ctx.lineWidth=3;
+      ctx.setLineDash([6,5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle='rgba(125,211,252,.08)';
+      ctx.fill();
+    } else {
+      ctx.strokeStyle='rgba(100,116,139,.4)';
+      ctx.lineWidth=2;
+      ctx.stroke();
+    }
+    // label
+    ctx.fillStyle = done?'#34d399':(isNext?'#7dd3fc':'#64748b');
+    ctx.font='bold 13px system-ui';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(done?'✓':(i+1), r.x, r.y);
+  });
+
+  // charge trail: faint predicted curve
+  drawTrail(g);
+
+  // drop
+  const d=g.drop;
+  const cr = 6 + g.charge*0.05;
+  // glow
+  const glow=ctx.createRadialGradient(d.x,d.y,0,d.x,d.y,cr*3.5);
+  glow.addColorStop(0, g.charge>80?'rgba(248,113,113,.8)':'rgba(125,211,252,.85)');
+  glow.addColorStop(1,'rgba(125,211,252,0)');
+  ctx.fillStyle=glow;
+  ctx.beginPath(); ctx.arc(d.x,d.y,cr*3.5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = g.charge>80?'#f87171':'#e0f2fe';
+  ctx.beginPath(); ctx.arc(d.x,d.y,cr,0,Math.PI*2); ctx.fill();
+
+  // flash
+  if(g.flash>0){
+    ctx.fillStyle='rgba(125,211,252,'+(g.flash*0.18)+')';
+    ctx.fillRect(0,0,W,H);
+  }
+}
+function drawTrail(g){
+  // simulate a short preview of the trajectory given current charge
+  const d=g.drop;
+  let x=d.x,y=d.y,vx=d.vx,vy=d.vy;
+  ctx.beginPath();
+  ctx.moveTo(x,y);
+  const steps=40;
+  for(let s=0;s<steps;s++){
+    const sp=Math.hypot(vx,vy);
+    if(sp>0.02){
+      const curve=g.charge*0.0016;
+      const px=-vy/sp, py=vx/sp;
+      vx+=px*sp*curve; vy+=py*sp*curve;
+    }
+    vx*=g.cfg.friction; vy*=g.cfg.friction;
+    x+=vx; y+=vy;
+    ctx.lineTo(x,y);
+  }
+  ctx.strokeStyle='rgba(125,211,252,'+(0.06+g.charge*0.0015)+')';
+  ctx.lineWidth=1.5;
+  ctx.stroke();
+}
+
+// ---- Loop ----
+let last=0, raf=null;
+function loop(t){
+  if(!last) last=t;
+  let dt=(t-last)/1000; last=t;
+  if(dt>0.05) dt=0.05;
+  if(game && !game.over) step(dt);
+  if(game) render();
+  raf=requestAnimationFrame(loop);
+}
+
+// ---- Start / button ----
+document.getElementById('start').addEventListener('click', ()=>{
+  audioInit();
+  if(AC && AC.state==='suspended') AC.resume();
+  let lvl=1;
+  if(game && game.won && game._next) lvl=game._next;
+  else if(game && game.won) lvl=game._next;
+  // on win -> next level; on loss -> restart same level
+  if(game && game.over && game.won){ lvl=game._next; }
+  else if(!game){ lvl=1; }
+  const carryScore = (game && game.over && game.won) ? game.score : 0;
+  game = newGame(lvl);
+  game.score = carryScore;
+  document.getElementById('overlay').style.display='none';
+  document.getElementById('final').style.display='none';
+  last=0;
+  if(!raf) raf=requestAnimationFrame(loop);
+});
+
+window.__game = { get state(){ return game; } };
+})();
+</script>
+</body>
+</html>
