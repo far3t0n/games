@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🐴 Phase Drift — фазовый дрейф</title>
+<style>
+:root { --bg:#0a0c12; --panel:#12151f; --accent:#5eead4; --accent2:#f472b6; --warn:#facc15; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:manipulation; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(10,12,18,.9), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#combo { color:var(--accent2); }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(10,12,18,.88); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:26px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:340px; line-height:1.5; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#0a0c12; border:none; padding:12px 32px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:20px; color:var(--warn); margin-bottom:8px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span id="combo"></span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>Фазовый дрейф</h1>
+  <div id="final"></div>
+  <p>Каждый объект тащит за собой маркер по кольцу — и маркер <b>замедляется</b> в целевом секторе. Тапни объект ровно когда маркер <b>замер в секторе</b>. Не раньше, не позже: скорость дрейфа в момент тапа решает всё.</p>
+  <button id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W, H, DPR;
+function resize(){ DPR = Math.min(window.devicePixelRatio||1, 2); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; ctx.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+
+// ---------- Audio (Web Audio API, no CDN) ----------
+let AC = null, masterGain;
+function audio(){
+  if(!AC){ AC = new (window.AudioContext||window.webkitAudioContext)(); masterGain = AC.createGain(); masterGain.gain.value = 0.35; masterGain.connect(AC.destination);
+    // field hum 80Hz
+    const o = AC.createOscillator(); o.type='sine'; o.frequency.value=80;
+    const g = AC.createGain(); g.gain.value=0.04; o.connect(g); g.connect(masterGain); o.start();
+  }
+  if(AC.state==='suspended') AC.resume();
+  return AC;
+}
+function tone(freq, dur, type='sine', vol=0.2, slideTo=null){
+  const ac = audio(); const t = ac.currentTime;
+  const o = ac.createOscillator(); const g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t+dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g); g.connect(masterGain); o.start(t); o.stop(t+dur+0.02);
+}
+const sfx = {
+  hit: ()=>tone(1200, 0.1, 'sine', 0.25),
+  miss: ()=>tone(200, 0.2, 'sawtooth', 0.18),
+  tick: ()=>tone(800, 0.03, 'square', 0.06),
+  slow: ()=>tone(400, 0.5, 'sine', 0.08, 200),
+  combo: n=>{ [500,700,900].forEach((f,i)=>setTimeout(()=>tone(f+n*40, 0.08,'sine',0.15), i*60)); },
+  fail: ()=>tone(80, 0.4, 'sine', 0.25, 40),
+};
+
+// ---------- Game state ----------
+const LEVELS = [
+  {n:15, sector:30, driftAmp:0.6, driftPeriod:14, slowThresh:6},
+  {n:16, sector:28, driftAmp:0.8, driftPeriod:12, slowThresh:6},
+  {n:18, sector:25, driftAmp:1.0, driftPeriod:10, slowThresh:5},
+  {n:19, sector:22, driftAmp:1.2, driftPeriod:9,  slowThresh:5},
+  {n:21, sector:18, driftAmp:1.5, driftPeriod:8,  slowThresh:4},
+  {n:22, sector:16, driftAmp:1.8, driftPeriod:7,  slowThresh:4},
+  {n:24, sector:13, driftAmp:2.2, driftPeriod:6,  slowThresh:3},
+  {n:25, sector:10, driftAmp:2.6, driftPeriod:5.5,slowThresh:3},
+];
+let level = 0, score = 0, combo = 0, running = false, lastT = 0;
+let objs = [];
+
+function rand(a,b){ return a + Math.random()*(b-a); }
+function randAngle(){ return rand(0, Math.PI*2); }
+// normalize angle to [0, 2pi)
+function norm(a){ a %= Math.PI*2; return a<0 ? a+Math.PI*2 : a; }
+// angular distance from a to b (0..pi)
+function angDist(a,b){ let d = Math.abs(norm(a)-norm(b)) % (Math.PI*2); return d > Math.PI ? Math.PI*2-d : d; }
+
+function makeObjs(n){
+  objs = [];
+  const margin = 24;
+  const cellW = (W - margin*2) / Math.ceil(Math.sqrt(n * W/H));
+  const cellH = (H - margin*2) / Math.floor((H - margin*2) / cellW);
+  const cols = Math.ceil(W / cellW), rows = Math.ceil(H / cellH);
+  const L = LEVELS[level];
+  for(let i=0;i<n;i++){
+    const cx = margin + (i % cols) * cellW + cellW/2 + rand(-cellW*0.15, cellW*0.15);
+    const cy = margin + Math.floor(i/cols) * cellH + cellH/2 + rand(-cellH*0.15, cellH*0.15);
+    objs.push({
+      x:cx, y:cy,
+      r: Math.min(cellW,cellH)*0.32,
+      angle: randAngle(),               // marker angle
+      baseSpeed: rand(0.25, 0.7),       // rad/s base rotation
+      driftPhase: randAngle(),          // phase of drift oscillation
+      driftPeriod: L.driftPeriod * rand(0.8, 1.25),
+      driftAmp: L.driftAmp * rand(0.7, 1.3), // rad/s amplitude of speed modulation
+      sectorAngle: randAngle(),         // target sector center
+      sector: L.sector * Math.PI/180,   // sector half-width
+      dead: false,
+      flash: 0,
+    });
+  }
+}
+// current drift speed multiplier: base speed + sinusoidal drift; slows near sector
+function driftSpeed(o, t){
+  const drift = o.driftAmp * Math.sin(2*Math.PI * t / o.driftPeriod + o.driftPhase);
+  let speed = o.baseSpeed + drift * 0.5;
+  // slow down when marker is inside/near sector: speed factor
+  const d = angDist(o.angle, o.sectorAngle);
+  const sectorW = o.sector * 2;
+  if(d < sectorW) speed *= Math.max(0.08, 1 - 0.9 * Math.cos(d / sectorW * Math.PI));
+  else if(d < sectorW * 1.8) speed *= 0.55;
+  return speed;
+}
+
+function start(){
+  level = 0; score = 0; combo = 0;
+  document.getElementById('overlay').style.display = 'none';
+  document.getElementById('final').style.display = 'none';
+  makeObjs(LEVELS[0].n);
+  running = true; lastT = performance.now();
+  audio();
+  requestAnimationFrame(loop);
+}
+function nextLevel(){
+  level++;
+  if(level >= LEVELS.length){
+    running = false;
+    document.getElementById('final').textContent = 'Победа! Счёт: ' + score;
+    document.getElementById('final').style.display = 'block';
+    document.getElementById('overlay').style.display = 'flex';
+    document.getElementById('start').textContent = 'Заново';
+    return;
+  }
+  sfx.combo(level);
+  makeObjs(LEVELS[level].n);
+}
+function tap(x,y){
+  if(!running) return;
+  audio();
+  const t = (performance.now() - t0) / 1000;
+  for(const o of objs){
+    if(o.dead) continue;
+    const dx = x-o.x, dy = y-o.y;
+    if(dx*dx + dy*dy > (o.r+14)*(o.r+14)) continue;
+    const speedNow = Math.abs(driftSpeed(o, t));
+    const d = angDist(o.angle, o.sectorAngle);
+    if(d < o.sector && speedNow < LEVELS[level].slowThresh * 0.02){
+      // correct
+      o.dead = true; o.flash = 1;
+      combo++;
+      const bonus = Math.min(combo, 10);
+      score += 10 + bonus * 2 + Math.round((1 - d/o.sector) * 10);
+      sfx.hit(); if(combo % 3 === 0) sfx.combo(combo);
+      const alive = objs.filter(v=>!v.dead).length;
+      if(alive === 0) nextLevel();
+    } else {
+      combo = 0; score = Math.max(0, score - 5);
+      sfx.miss();
+      o.flash = -1;
+    }
+    updateHud();
+    return;
+  }
+}
+let t0 = 0;
+function updateHud(){
+  document.getElementById('lvl').textContent = level+1;
+  document.getElementById('score').textContent = score;
+  document.getElementById('combo').textContent = combo > 2 ? '🔥' + combo : '';
+}
+
+let lastTick = {};
+function loop(now){
+  if(!running) return;
+  const t = (now - t0)/1000;
+  const dt = Math.min((now - lastT)/1000, 0.05);
+  lastT = now;
+
+  ctx.fillStyle = '#0a0c12';
+  ctx.fillRect(0,0,W,H);
+
+  for(const o of objs){
+    if(o.dead) continue;
+    const speed = driftSpeed(o, t);
+    o.angle = norm(o.angle + speed * dt);
+    if(o.flash !== 0) o.flash = Math.max(0, Math.abs(o.flash) - dt*3) * Math.sign(o.flash||1);
+
+    // tick sound when entering sector
+    const d = angDist(o.angle, o.sectorAngle);
+    const inSector = d < o.sector;
+    if(inSector && !lastTick[o.y + ':' + Math.round(o.x)]){ sfx.tick(); lastTick[o.y+':'+Math.round(o.x)] = true; }
+    if(!inSector) lastTick[o.y+':'+Math.round(o.x)] = false;
+
+    // body
+    const pulse = 0.85 + 0.15 * Math.sin(t*2 + o.driftPhase);
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r*pulse, 0, Math.PI*2);
+    ctx.fillStyle = o.flash>0 ? 'rgba(94,234,212,.25)' : o.flash<0 ? 'rgba(244,114,182,.2)' : 'rgba(30,41,59,.9)';
+    ctx.fill();
+    ctx.strokeStyle = o.flash>0 ? '#5eead4' : o.flash<0 ? '#f472b6' : '#334155';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // target sector arc
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r*pulse, o.sectorAngle - o.sector, o.sectorAngle + o.sector);
+    ctx.strokeStyle = inSector ? 'rgba(250,204,21,.9)' : 'rgba(250,204,21,.25)';
+    ctx.lineWidth = inSector ? 4 : 2;
+    ctx.stroke();
+
+    // marker: line from center + dot
+    const mx = o.x + Math.cos(o.angle)*o.r*pulse;
+    const my = o.y + Math.sin(o.angle)*o.r*pulse;
+    ctx.beginPath();
+    ctx.moveTo(o.x, o.y);
+    ctx.lineTo(mx, my);
+    const slow = Math.abs(speed) < LEVELS[level].slowThresh*0.02;
+    ctx.strokeStyle = slow ? '#5eead4' : '#e2e8f0';
+    ctx.lineWidth = slow ? 3 : 1.5;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(mx, my, slow ? 5 : 3, 0, Math.PI*2);
+    ctx.fillStyle = slow ? '#5eead4' : '#94a3b8';
+    ctx.fill();
+  }
+  requestAnimationFrame(loop);
+}
+
+cv.addEventListener('pointerdown', e=>{
+  const r = cv.getBoundingClientRect();
+  tap(e.clientX - r.left, e.clientY - r.top);
+});
+document.getElementById('start').addEventListener('click', ()=>{ t0 = performance.now(); start(); });
+updateHud();
+</script>
+</body>
+</html>
