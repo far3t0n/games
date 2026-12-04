@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Phase Shatter — фазовый шаттер</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: #060912; color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center;
+    z-index: 10; font-size: 15px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  #round { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #time .val { color: #ffd27e; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(5,8,16,0.88);
+    z-index: 20; text-align: center; padding: 20px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 30px; margin-bottom: 12px; color: #7ec8ff; }
+  #overlay p { font-size: 15px; line-height: 1.55; max-width: 360px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay .big { font-size: 24px; color: #8ff0c8; margin: 12px 0; }
+  #overlay button {
+    margin-top: 18px;
+    background: #1b2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    font-size: 17px; padding: 12px 30px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="hud-item">раунд <span id="round" class="val">1</span></div>
+    <div class="hud-item">счёт <span id="score" class="val">0</span></div>
+    <div class="hud-item">время <span id="time" class="val">30</span></div>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="overlay">
+    <h1>Фазовый шаттер</h1>
+    <p>Каждый объект пульсирует со своей фазой. Его маркер вращается — и <b>замирает</b> на мгновение.</p>
+    <p>Тапни объект <b>ровно когда маркер застыл и указывает в золотой сектор</b>. Мимо — штраф.</p>
+    <p class="big" id="finalScore">0</p>
+    <button id="startBtn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const startBtn = document.getElementById('startBtn');
+  const roundEl = document.getElementById('round');
+  const scoreEl = document.getElementById('score');
+  const timeEl = document.getElementById('time');
+  const finalScoreEl = document.getElementById('finalScore');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize); window.addEventListener('error', e => (window.__pageErrs = window.__pageErrs || []).push(e.message));
+  resize();
+
+  // ---------- Web Audio ----------
+  let AC = null;
+  function audio() {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, when, slideTo) {
+    const ac = audio();
+    const t = ac.currentTime + (when || 0);
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(ac.destination);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+  const sfx = {
+    tick()   { tone(1200, 0.05, 'square', 0.05); },
+    good()   { tone(880, 0.12, 'sine', 0.16); tone(1320, 0.18, 'sine', 0.12, 0.05); },
+    bad()    { tone(140, 0.28, 'sawtooth', 0.16, 0, 90); },
+    round()  { [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.22, 'triangle', 0.13, i * 0.09)); },
+    fail()   { tone(220, 0.6, 'sawtooth', 0.14, 0, 70); },
+    hum(freq) { tone(freq, 1.4, 'sine', 0.02); }
+  };
+
+  // ---------- Game state ----------
+  const ROUNDS = 5;
+  const ROUND_TIME = 30;
+  let objects = []; window.__debug = { get objects(){ return objects; }, get time(){ return lastT; }, tap: (x,y) => tap(x,y) };
+  let round = 1, score = 0, timeLeft = ROUND_TIME;
+  let running = false, lastT = 0;
+  let roundNeed = 0, roundHit = 0;
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  function genRound(r) {
+    // round 1..5: 15 -> 25 objects, periods 1.2-4s -> converge ~2s, sector 60°->30°, freeze 0.5->0.3s
+    const count = 15 + Math.round((r - 1) * 2.5);
+    const spread = 1.4 - (r - 1) * 0.22;      // half-width of period range
+    const periodMin = 2.0 - Math.min(spread, 1.0), periodMax = 2.0 + Math.min(spread, 1.0);
+    const sectorDeg = 60 - (r - 1) * 7.5;      // 60 -> 30
+    const freezeS = 0.5 - (r - 1) * 0.05;      // 0.5 -> 0.3
+    const pad = 56;
+    objects = [];
+    // place on jittered grid
+    const cols = Math.ceil(Math.sqrt(count * W / Math.max(H, 1)));
+    const rows = Math.ceil(count / cols);
+    const cw = (W - pad * 2) / cols, ch = (H - pad * 2 - 40) / rows;
+    let i = 0;
+    while (objects.length < count && i < count * 4) {
+      const cx = pad + (i % cols) * cw + cw / 2 + rand(-cw * 0.25, cw * 0.25);
+      const cy = pad + 40 + Math.floor(i / cols) * ch + ch / 2 + rand(-ch * 0.25, ch * 0.25);
+      if (cx < pad || cx > W - pad || cy < pad + 40 || cy > H - pad) { i++; continue; }
+      let ok = objects.every(o => Math.hypot(o.x - cx, o.y - cy) > 64);
+      if (ok) {
+        const period = rand(periodMin, periodMax);
+        objects.push({
+          x: cx, y: cy, r: 26,
+          period,
+          phase: rand(0, Math.PI * 2),
+          // freeze cycle: fraction of cycle where marker is frozen
+          freezeFrac: freezeS / period,
+          freezeAt: rand(0, 1 - 0.1),      // cycle position where freeze starts
+          freezeAngle: rand(0, Math.PI * 2),
+          sectorAngle: rand(0, Math.PI * 2),
+          sectorHalf: (sectorDeg * Math.PI / 180) / 2,
+          alive: true,
+          pulse: 0, flash: 0, flashBad: 0
+        });
+      }
+      i++;
+    }
+    roundNeed = Math.max(5, Math.floor(objects.length * 0.45));
+    roundHit = 0;
+    timeLeft = ROUND_TIME;
+  }
+
+  // marker angle for object at time t
+  function markerAngle(o, t) {
+    const cyc = ((t / o.period + o.phase / (Math.PI * 2)) % 1 + 1) % 1;
+    const fStart = o.freezeAt, fEnd = o.freezeAt + o.freezeFrac;
+    if (cyc < fStart) {
+      // rotating: angle sweeps from 0 to freezeAngle over fStart of cycle
+      return (cyc / fStart) * o.freezeAngle;
+    }
+    if (cyc < fEnd) return o.freezeAngle; // frozen
+    // rotating again: freezeAngle -> 2π
+    const p = (cyc - fEnd) / (1 - fEnd);
+    return o.freezeAngle + p * (Math.PI * 2 - o.freezeAngle);
+  }
+  function inFreeze(o, t) {
+    const cyc = ((t / o.period + o.phase / (Math.PI * 2)) % 1 + 1) % 1;
+    return cyc >= o.freezeAt && cyc < o.freezeAt + o.freezeFrac;
+  }
+  function angDiff(a, b) {
+    let d = (a - b) % (Math.PI * 2);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return Math.abs(d);
+  }
+
+  function tap(x, y) {
+    if (!running) return;
+    audio();
+    for (const o of objects) {
+      if (!o.alive) continue;
+      if (Math.hypot(o.x - x, o.y - y) <= o.r + 10) {
+        const frozen = inFreeze(o, lastT);
+        const onSector = angDiff(o.freezeAngle, o.sectorAngle) <= o.sectorHalf;
+        if (frozen && onSector) {
+          o.alive = false; o.pulse = 1;
+          score += 10; roundHit++;
+          sfx.good();
+          if (roundHit >= roundNeed) endRound(true);
+        } else {
+          o.flashBad = 1;
+          score = Math.max(0, score - 5);
+          sfx.bad();
+        }
+        updateHud();
+        return;
+      }
+    }
+  }
+
+  function updateHud() {
+    roundEl.textContent = round;
+    scoreEl.textContent = score;
+    timeEl.textContent = Math.max(0, Math.ceil(timeLeft));
+  }
+
+  function endRound(win) {
+    if (win) {
+      sfx.round();
+      score += Math.ceil(timeLeft) * 2;
+      if (round >= ROUNDS) { finish(true); return; }
+      round++;
+      genRound(round);
+    } else {
+      sfx.fail();
+      finish(false);
+    }
+  }
+
+  function finish(win) {
+    running = false;
+    overlay.classList.remove('hidden');
+    overlay.querySelector('h1').textContent = win ? 'Фазы пройдены' : 'Обрыв фазы';
+    overlay.querySelectorAll('p').forEach(p => p.remove());
+    const p = document.createElement('p');
+    p.textContent = win ? 'Все раунды — каждый тап в своей фазе.' : `Раунд ${round}. Читай маркеры внимательнее.`;
+    overlay.insertBefore(p, finalScoreEl);
+    finalScoreEl.textContent = 'Счёт: ' + score;
+    startBtn.textContent = 'Ещё раз';
+  }
+
+  startBtn.addEventListener('click', () => {
+    audio();
+    round = 1; score = 0;
+    overlay.classList.add('hidden');
+    genRound(1);
+    running = true;
+    updateHud();
+  });
+
+  // pointer
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    tap(e.clientX, e.clientY);
+  });
+
+  // ---------- Render ----------
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    const t = lastT;
+    for (const o of objects) {
+      if (!o.alive) {
+        // death pulse ring
+        if (o.pulse > 0) {
+          o.pulse = Math.max(0, o.pulse - 0.03);
+          ctx.beginPath();
+          ctx.arc(o.x, o.y, o.r + (1 - o.pulse) * 30, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(143,240,200,${o.pulse * 0.7})`;
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+        continue;
+      }
+      const cyc = ((t / o.period + o.phase / (Math.PI * 2)) % 1 + 1) % 1;
+      const frozen = inFreeze(o, t);
+      const breath = 0.5 + 0.5 * Math.sin(cyc * Math.PI * 2);
+      o.flashBad = Math.max(0, o.flashBad - 0.04);
+
+      // body
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, o.r * (0.9 + breath * 0.12), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(30,42,74,${0.75 + breath * 0.2})`;
+      ctx.fill();
+      ctx.lineWidth = frozen ? 3 : 1.5;
+      ctx.strokeStyle = frozen ? '#8ff0c8' : `rgba(120,150,220,${0.5 + breath * 0.3})`;
+      ctx.stroke();
+
+      // target sector (gold arc)
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, o.r + 6, o.sectorAngle - o.sectorHalf, o.sectorAngle + o.sectorHalf);
+      ctx.strokeStyle = 'rgba(255,210,126,0.9)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      // marker line
+      const a = markerAngle(o, t);
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(o.x + Math.cos(a) * (o.r - 5), o.y + Math.sin(a) * (o.r - 5));
+      ctx.strokeStyle = frozen ? '#ffffff' : 'rgba(200,215,245,0.85)';
+      ctx.lineWidth = frozen ? 3 : 2;
+      ctx.stroke();
+
+      // bad flash
+      if (o.flashBad > 0) {
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, o.r + 8, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255,120,110,${o.flashBad * 0.8})`;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+    }
+  }
+
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    const t = ts / 1000;
+    if (!running) { lastT = t; draw(); return; }
+    const dt = Math.min(0.05, t - lastT);
+    lastT = t;
+    timeLeft -= dt;
+    if (timeLeft <= 0) { endRound(false); }
+    updateHud();
+    draw();
+  }
+  requestAnimationFrame(ts => { lastT = ts / 1000; loop(ts); });
+})();
+</script>
+</body>
+</html>
