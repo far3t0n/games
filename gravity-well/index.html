@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Gravity Well — гравитационный колодец</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0a0e1a;
+    color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  #hud {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 10;
+    font-size: 15px;
+    pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-item .val { color: #7ec8ff; font-weight: 600; }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #taps .val { color: #ffd27e; }
+  #canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(6,9,16,0.88);
+    z-index: 20;
+    text-align: center;
+    padding: 20px;
+    transition: opacity 0.25s;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay h1 {
+    font-size: 30px;
+    margin-bottom: 14px;
+    color: #a8c8ff;
+    letter-spacing: 1px;
+  }
+  #overlay .sub {
+    font-size: 15px;
+    color: #8a96b0;
+    max-width: 340px;
+    line-height: 1.55;
+    margin-bottom: 26px;
+  }
+  #overlay .stat {
+    font-size: 18px;
+    color: #d0d8e8;
+    margin-bottom: 22px;
+    line-height: 1.7;
+  }
+  #overlay .stat b { color: #8ff0c8; font-size: 22px; }
+  #startBtn {
+    font-size: 18px;
+    padding: 14px 38px;
+    border: none;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #3a6fd8, #5a4fd8);
+    color: #fff;
+    cursor: pointer;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    transition: transform 0.1s;
+  }
+  #startBtn:active { transform: scale(0.96); }
+  #hint {
+    position: absolute;
+    bottom: 14px;
+    left: 0; right: 0;
+    text-align: center;
+    font-size: 13px;
+    color: #5a6480;
+    z-index: 5;
+    pointer-events: none;
+  }
+  #flash {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 34px;
+    font-weight: 700;
+    pointer-events: none;
+    z-index: 15;
+    opacity: 0;
+    transition: opacity 0.4s;
+  }
+  #flash.show { opacity: 1; }
+  #flash.good { color: #8ff0c8; }
+  #flash.bad { color: #ff7a7a; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div class="hud-item">Ур. <span class="val" id="level">1</span></div>
+    <div class="hud-item" id="taps">Тапы <span class="val" id="tapsVal">0/6</span></div>
+    <div class="hud-item">Score <span class="val" id="score">0</span></div>
+  </div>
+  <div id="hint">Тап по экрану создаёт массу, которая всасывает частицы</div>
+  <div id="flash"></div>
+  <div id="overlay">
+    <h1>Gravity Well</h1>
+    <div class="sub">Тап создаёт массиву — она притягивает частицы по закону 1/d². Собери <b style="color:#8ff0c8">все</b> частицы в главную лунку (звёздочка) за лимит тапов. Частицы, улетевшие за край — потеряны.</div>
+    <div class="stat" id="ovStat"></div>
+    <button id="startBtn">Играть</button>
+  </div>
+</div>
+<script>
+(function() {
+  'use strict';
+  // ===== Canvas setup =====
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ===== Web Audio =====
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) { audioCtx = null; }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  }
+  function tone(freq, dur, type, gain, slideTo) {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(slideTo, 1), t + dur);
+    g.gain.setValueAtTime(gain || 0.3, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+  const sfx = {
+    create:  () => tone(90, 0.25, 'sine', 0.5, 45),       // низкий бум массы
+    capture: () => tone(660, 0.18, 'sine', 0.35, 880),    // дзинь в лунку
+    lose:    () => tone(180, 0.3, 'sawtooth', 0.25, 60),  // потеря частицы
+    win:     () => { tone(523, 0.12, 'sine', 0.3); setTimeout(()=>tone(659,0.12,'sine',0.3),110); setTimeout(()=>tone(784,0.2,'sine',0.35),220); },
+    loseAll: () => { tone(220, 0.2, 'sawtooth', 0.3, 80); setTimeout(()=>tone(160,0.3,'sawtooth',0.3,50),180); }
+  };
+
+  // ===== HUD / overlay =====
+  const elLevel = document.getElementById('level');
+  const elTaps  = document.getElementById('tapsVal');
+  const elScore = document.getElementById('score');
+  const overlay = document.getElementById('overlay');
+  const ovStat  = document.getElementById('ovStat');
+  const startBtn= document.getElementById('startBtn');
+  const flash   = document.getElementById('flash');
+
+  function flashMsg(txt, cls) {
+    flash.textContent = txt;
+    flash.className = 'show ' + (cls||'');
+    clearTimeout(flash._t);
+    flash._t = setTimeout(()=>{ flash.className = ''; }, 900);
+  }
+
+  // ===== Game state =====
+  const G = {
+    running: false,
+    level: 1,
+    score: 0,
+    best: 0,
+    taps: 0,
+    tapLimit: 6,
+    particles: [],   // {x,y,vx,vy,alive}
+    wells: [],       // {x,y,mass,life,maxLife}
+    goal: null,      // {x,y,r}
+    timeLeft: null,  // null = no timer
+    timerMax: null,
+    lastTime: 0,
+    shake: 0
+  };
+
+  function levelParams(lv) {
+    let n, taps, goalR, drift, noiseWells, timer;
+    if (lv <= 3)      { n=15; taps=6; goalR=30; drift=0.5; noiseWells=0; timer=null; }
+    else if (lv <= 6) { n=25; taps=6; goalR=26; drift=0.9; noiseWells=2; timer=null; }
+    else              { n=35; taps=5; goalR=22; drift=1.3; noiseWells=2; timer=45; }
+    return { n, taps, goalR, drift, noiseWells, timer };
+  }
+
+  function startLevel(lv) {
+    const p = levelParams(lv);
+    G.level = lv;
+    G.taps = 0;
+    G.tapLimit = p.taps;
+    G.particles = [];
+    G.wells = [];
+    G.shake = 0;
+    // goal in a corner-ish area
+    const mx = 70, myTop = 90, myBot = H - 50;
+    G.goal = {
+      x: mx + Math.random() * (W - 2*mx),
+      y: myTop + Math.random() * (myBot - myTop),
+      r: p.goalR
+    };
+    // spawn particles away from goal
+    for (let i = 0; i < p.n; i++) {
+      let x, y, tries = 0;
+      do {
+        x = 30 + Math.random() * (W - 60);
+        y = myTop + Math.random() * (myBot - myTop);
+        tries++;
+      } while (Math.hypot(x - G.goal.x, y - G.goal.y) < G.goal.r * 3.5 && tries < 30);
+      G.particles.push({
+        x, y,
+        vx: (Math.random() - 0.5) * 8 * p.drift,
+        vy: (Math.random() - 0.5) * 8 * p.drift,
+        alive: true
+      });
+    }
+    // noise wells (distractors)
+    for (let i = 0; i < p.noiseWells; i++) {
+      G.wells.push({
+        x: 60 + Math.random() * (W - 120),
+        y: myTop + Math.random() * (myBot - myTop),
+        mass: 0.7,
+        life: Infinity, maxLife: Infinity,
+        noise: true
+      });
+    }
+    G.timeLeft = p.timer;
+    G.timerMax = p.timer;
+    elLevel.textContent = lv;
+    updateHUD();
+    G.running = true;
+    overlay.classList.add('hidden');
+    G.lastTime = performance.now();
+  }
+
+  function updateHUD() {
+    elTaps.textContent = G.taps + '/' + G.tapLimit;
+    elScore.textContent = G.score;
+  }
+
+  // ===== Input =====
+  function onPointer(e) {
+    if (!G.running) return;
+    ensureAudio();
+    const rect = canvas.getBoundingClientRect();
+    let cx, cy;
+    if (e.touches && e.touches.length) {
+      cx = e.touches[0].clientX - rect.left;
+      cy = e.touches[0].clientY - rect.top;
+    } else {
+      cx = e.clientX - rect.left;
+      cy = e.clientY - rect.top;
+    }
+    if (G.taps >= G.tapLimit) return;
+    G.taps++;
+    G.wells.push({ x: cx, y: cy, mass: 1.8, life: 6, maxLife: 6, noise: false });
+    sfx.create();
+    G.shake = 6;
+    updateHUD();
+  }
+  canvas.addEventListener('pointerdown', onPointer, { passive: true });
+  canvas.addEventListener('touchstart', function(e){ e.preventDefault(); onPointer(e); }, { passive: false });
+
+  startBtn.addEventListener('click', function() {
+    ensureAudio();
+    G.score = 0;
+    G.best = Math.max(G.best, G.score);
+    startLevel(1);
+  });
+
+  // ===== Physics =====
+  const G_CONST = 18000;   // gravitational constant
+  const MAX_FORCE = 1600;  // cap acceleration
+  const DAMP = 0.999;     // slight velocity damping
+
+  function step(dt) {
+    // timer
+    if (G.timeLeft !== null) {
+      G.timeLeft -= dt;
+      if (G.timeLeft <= 0) {
+        return endLevel(false, 'Время вышло');
+      }
+    }
+    // wells decay
+    for (let i = G.wells.length - 1; i >= 0; i--) {
+      const w = G.wells[i];
+      if (w.noise) continue;
+      w.life -= dt;
+      if (w.life <= 0) G.wells.splice(i, 1);
+    }
+    // particles
+    let lostThisFrame = 0;
+    for (const p of G.particles) {
+      if (!p.alive) continue;
+      let ax = 0, ay = 0;
+      // attract to goal
+      {
+        const dx = G.goal.x - p.x, dy = G.goal.y - p.y;
+        const d2 = dx*dx + dy*dy + 60;
+        const d = Math.sqrt(d2);
+        let f = G_CONST * 2.2 / d2;
+        f = Math.min(f, MAX_FORCE);
+        ax += f * dx / d;
+        ay += f * dy / d;
+      }
+      // attract to wells
+      for (const w of G.wells) {
+        const dx = w.x - p.x, dy = w.y - p.y;
+        const d2 = dx*dx + dy*dy + 40;
+        const d = Math.sqrt(d2);
+        let f = G_CONST * w.mass / d2;
+        f = Math.min(f, MAX_FORCE);
+        ax += f * dx / d;
+        ay += f * dy / d;
+      }
+      p.vx = (p.vx + ax * dt) * DAMP;
+      p.vy = (p.vy + ay * dt) * DAMP;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      // captured by goal
+      const gdx = p.x - G.goal.x, gdy = p.y - G.goal.y;
+      if (gdx*gdx + gdy*gdy < G.goal.r * G.goal.r) {
+        p.alive = false;
+        sfx.capture();
+        G.score += 10;
+        updateHUD();
+        continue;
+      }
+      // lost off screen
+      if (p.x < -20 || p.x > W + 20 || p.y < -20 || p.y > H + 20) {
+        p.alive = false;
+        lostThisFrame++;
+      }
+    }
+    if (lostThisFrame > 0) sfx.lose();
+
+    // check win: all particles captured
+    const alive = G.particles.filter(p => p.alive).length;
+    if (alive === 0) {
+      // did we lose any? check score vs expected
+      const captured = G.particles.filter(p => !p.alive).length;
+      // if any particle went off-screen, it's a loss
+      // we can't distinguish; use: if we used all taps and some lost => loss
+      // simpler: if all captured (score gained for all) => win
+      const total = G.particles.length;
+      const capturedPts = Math.round(G.score / 10);
+      if (capturedPts >= total) {
+        const bonus = (G.tapLimit - G.taps) * 20;
+        G.score += bonus;
+        G.best = Math.max(G.best, G.score);
+        return endLevel(true);
+      } else {
+        return endLevel(false, 'Частицы улетели за край');
+      }
+    }
+    // check taps exhausted & no progress possible
+    if (G.taps >= G.tapLimit && G.timeLeft === null) {
+      // give a grace period: if particles still moving and none captured in a while, we can't force
+      // just let it run; player can't do more but particles may still fall in
+    }
+  }
+
+  function endLevel(won, reason) {
+    G.running = false;
+    if (won) {
+      sfx.win();
+      flashMsg('Уровень пройден!', 'good');
+      setTimeout(()=> showOverlay(true), 600);
+    } else {
+      sfx.loseAll();
+      flashMsg(reason || 'Поражение', 'bad');
+      G.shake = 10;
+      setTimeout(()=> showOverlay(false, reason), 700);
+    }
+  }
+
+  function showOverlay(won, reason) {
+    overlay.classList.remove('hidden');
+    startBtn.textContent = won ? 'Следующий уровень' : 'Заново';
+    if (won) {
+      ovStat.innerHTML = 'Уровень <b>' + G.level + '</b> пройден<br>Score: <b>' + G.score + '</b>';
+      startBtn.onclick = function(){ ensureAudio(); startLevel(G.level + 1); };
+    } else {
+      ovStat.innerHTML = 'Уровень <b>' + G.level + '</b><br>' + (reason||'') + '<br>Score: <b>' + G.score + '</b><br>Рекорд: <b>' + G.best + '</b>';
+      startBtn.onclick = function(){ ensureAudio(); G.score = 0; startLevel(1); };
+    }
+  }
+
+  // ===== Render =====
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // bg gradient
+    const bg = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, Math.max(W,H)*0.7);
+    bg.addColorStop(0, '#0e1428');
+    bg.addColorStop(1, '#070a14');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // shake
+    ctx.save();
+    if (G.shake > 0.2) {
+      ctx.translate((Math.random()-0.5)*G.shake, (Math.random()-0.5)*G.shake);
+      G.shake *= 0.86;
+    }
+
+    // goal (main pit)
+    if (G.goal) {
+      const g = G.goal;
+      const glow = ctx.createRadialGradient(g.x, g.y, 0, g.x, g.y, g.r * 2.6);
+      glow.addColorStop(0, 'rgba(120,240,190,0.5)');
+      glow.addColorStop(0.5, 'rgba(80,200,160,0.18)');
+      glow.addColorStop(1, 'rgba(80,200,160,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath(); ctx.arc(g.x, g.y, g.r * 2.6, 0, Math.PI*2); ctx.fill();
+      // ring
+      ctx.strokeStyle = 'rgba(140,255,205,0.85)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(g.x, g.y, g.r, 0, Math.PI*2); ctx.stroke();
+      // star
+      ctx.fillStyle = '#c8ffe0';
+      ctx.font = (g.r * 0.9) + 'px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('✦', g.x, g.y);
+    }
+
+    // wells
+    for (const w of G.wells) {
+      const alpha = w.noise ? 0.5 : Math.min(1, w.life / w.maxLife + 0.2);
+      const rad = w.noise ? 10 : 14 * (0.5 + 0.5 * (w.life / w.maxLife));
+      const grd = ctx.createRadialGradient(w.x, w.y, 0, w.x, w.y, rad * 2);
+      if (w.noise) {
+        grd.addColorStop(0, 'rgba(255,150,90,' + (0.45*alpha) + ')');
+        grd.addColorStop(1, 'rgba(255,150,90,0)');
+      } else {
+        grd.addColorStop(0, 'rgba(130,170,255,' + (0.6*alpha) + ')');
+        grd.addColorStop(1, 'rgba(130,170,255,0)');
+      }
+      ctx.fillStyle = grd;
+      ctx.beginPath(); ctx.arc(w.x, w.y, rad*2, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = w.noise ? 'rgba(255,170,110,'+alpha+')' : 'rgba(170,200,255,'+alpha+')';
+      ctx.beginPath(); ctx.arc(w.x, w.y, w.noise? 3 : 5, 0, Math.PI*2); ctx.fill();
+    }
+
+    // particles
+    for (const p of G.particles) {
+      if (!p.alive) continue;
+      const spd = Math.hypot(p.vx, p.vy);
+      const hue = 180 + Math.min(40, spd * 0.15);
+      ctx.fillStyle = 'hsl(' + hue + ', 80%, 72%)';
+      ctx.shadowColor = 'hsl(' + hue + ', 80%, 60%)';
+      ctx.shadowBlur = 6;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+
+    // timer bar
+    if (G.timeLeft !== null && G.timerMax) {
+      const frac = Math.max(0, G.timeLeft / G.timerMax);
+      const barW = Math.min(W - 40, 300);
+      const bx = (W - barW) / 2, by = H - 28;
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      roundRect(bx, by, barW, 8, 4); ctx.fill();
+      ctx.fillStyle = frac > 0.3 ? 'rgba(120,200,255,0.8)' : 'rgba(255,120,120,0.85)';
+      roundRect(bx, by, barW * frac, 8, 4); ctx.fill();
+    }
+  }
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  // ===== Loop =====
+  function loop(now) {
+    if (G.running) {
+      let dt = (now - G.lastTime) / 1000;
+      G.lastTime = now;
+      if (dt > 0.05) dt = 0.05;
+      step(dt);
+    } else {
+      G.lastTime = now;
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // initial overlay
+  ovStat.innerHTML = 'Собери все частицы в лунку ✦ за лимит тапов';
+})();
+</script>
+</body>
+</html>
