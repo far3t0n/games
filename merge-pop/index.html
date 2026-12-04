@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🫧 Merge Pop</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🫧</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#status { text-align:center; margin-bottom:8px; font-size:14px; color:var(--fg); min-height:20px; }
+#score { text-align:center; font-size:18px; color:var(--acc); margin-bottom:8px; }
+#best { text-align:center; font-size:12px; color:#888; margin-bottom:8px; }
+.board { position:relative; width:100%; aspect-ratio:1; background:#0f0f1a; border-radius:8px; overflow:hidden; }
+.bubble { position:absolute; border-radius:50%; cursor:pointer; display:flex; align-items:center; justify-content:center; font-weight:bold; color:rgba(255,255,255,0.9); text-shadow:0 1px 3px rgba(0,0,0,0.6); box-shadow:inset -4px -6px 10px rgba(0,0,0,0.35), 0 2px 6px rgba(0,0,0,0.4); transition:transform 0.15s; user-select:none; -webkit-user-select:none; }
+.bubble:active { transform:scale(0.9); }
+.bubble.pop { animation:pop 0.25s ease-out forwards; }
+@keyframes pop { 0%{transform:scale(1);opacity:1} 60%{transform:scale(1.4)} 100%{transform:scale(0);opacity:0} }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🫧 Merge Pop</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best">Рекорд: —</div>
+    <div id="status">Тапай 2+ одинаковых пузыря</div>
+    <div class="board" id="board"></div>
+    <button class="btn" id="start">Новая игра</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const board = document.getElementById('board');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+
+const COLORS = ['#e74c3c','#3498db','#2ecc71','#f1c40f','#9b59b6','#e67e22'];
+const N = 4;
+let bubbles = [];
+let score = 0;
+let running = false;
+let best = parseInt(localStorage.getItem('mergepop-best')||'0');
+bestEl.textContent = best > 0 ? 'Рекорд: ' + best : 'Рекорд: —';
+
+function rand(n) { return Math.floor(Math.random()*n); }
+
+function posB(b) {
+    const cell = 100/N;
+    const pad = 3;
+    b.el.style.left = (b.x*cell+pad)+'%';
+    b.el.style.top = (b.y*cell+pad)+'%';
+    b.el.style.width = (cell-2*pad)+'%';
+    b.el.style.height = (cell-2*pad)+'%';
+}
+
+function mkBubble(x, y) {
+    const el = document.createElement('div');
+    el.className = 'bubble';
+    const c = rand(COLORS.length);
+    el.style.background = COLORS[c];
+    const b = {x, y, color:c, el};
+    posB(b);
+    board.appendChild(el);
+    el.addEventListener('click', () => tap(b));
+    return b;
+}
+
+function makeGrid() {
+    bubbles = [];
+    board.innerHTML = '';
+    for (let y=0; y<N; y++) for (let x=0; x<N; x++) bubbles.push(mkBubble(x,y));
+}
+
+function updateScore() { scoreEl.textContent = score; }
+
+function tap(b) {
+    if (!running) return;
+    const seen = new Set();
+    const stack = [b];
+    const group = [];
+    while (stack.length) {
+        const cur = stack.pop();
+        const key = cur.x+','+cur.y;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!bubbles.includes(cur)) continue;
+        group.push(cur);
+        bubbles.forEach(o => {
+            if (o.color===b.color && Math.abs(o.x-cur.x)+Math.abs(o.y-cur.y)===1 && !seen.has(o.x+','+o.y)) stack.push(o);
+        });
+    }
+    if (group.length < 2) { statusEl.textContent = 'Нужно минимум 2 рядом'; return; }
+    const pts = group.length * 10;
+    score += pts;
+    updateScore();
+    statusEl.textContent = '+' + pts;
+    group.forEach(g => g.el.classList.add('pop'));
+    setTimeout(() => {
+        group.forEach(g => { const i=bubbles.indexOf(g); if(i>=0) bubbles.splice(i,1); g.el.remove(); });
+        for (let x=0; x<N; x++) {
+            const col = bubbles.filter(b => b.x===x).sort((a,b2)=>a.y-b2.y);
+            col.forEach((b,i) => { b.y = i; posB(b); });
+        }
+        for (let x=0; x<N; x++) {
+            const col = bubbles.filter(b => b.x===x);
+            for (let i=col.length; i<N; i++) bubbles.push(mkBubble(x, i));
+        }
+        if (!canMove()) {
+            running = false;
+            if (score > best) { best = score; localStorage.setItem('mergepop-best', best); bestEl.textContent = 'Рекорд: ' + best; }
+            statusEl.textContent = 'Конец! Счёт: ' + score;
+        }
+    }, 220);
+}
+
+function canMove() {
+    for (const b of bubbles) {
+        if (bubbles.some(o => o!==b && o.color===b.color && Math.abs(o.x-b.x)+Math.abs(o.y-b.y)===1)) return true;
+    }
+    return false;
+}
+
+function start() {
+    score = 0; running = true;
+    updateScore();
+    statusEl.textContent = 'Тапай 2+ одинаковых пузыря';
+    makeGrid();
+}
+
+startBtn.addEventListener('click', start);
+start();
+</script>
+</body>
+</html>
