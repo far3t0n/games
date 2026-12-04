@@ -426,8 +426,11 @@ function loop(t) {
   S.residual *= Math.exp(-S.residualDecay * dt);
   const totalM = S.extTorque + S.residual;
   S.omega += (totalM / S.I) * dt;
-  // Естественное затухание
+  // Естественное затухание: экспоненциальное + постоянное (иначе колесо вращается вечно)
   S.omega *= Math.exp(-0.15 * dt);
+  const damp = 0.012 * dt;
+  if (Math.abs(S.omega) <= damp) S.omega = 0;
+  else S.omega -= Math.sign(S.omega) * damp;
   S.theta += S.omega * dt;
 
   // Обороты
@@ -439,8 +442,8 @@ function loop(t) {
 
   humUpdate(S.omega);
 
-  // Проверка остановки
-  if (Math.abs(S.omega) < 0.05 && S.taps > 0 && !S.braking) {
+  // Проверка остановки: только после реального разгона
+  if (S.omega === 0 && S.taps > 0 && S.turns >= 0.25) {
     checkStop();
   }
 
