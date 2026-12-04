@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Резонансный лабиринт (resonance-maze)</title>
+<style>
+  :root { --bg:#0b0e14; --fg:#cfd8e3; --acc:#7dd3fc; --warn:#f87171; --dim:#3a4656; --good:#6ee7b7; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,monospace; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; flex-direction:column; }
+  #hud { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; font-size:13px; gap:6px; flex-wrap:wrap; }
+  #hud .val { color:var(--acc); font-weight:bold; }
+  #hud .bad { color:var(--warn); }
+  #hint { padding:0 12px 4px; font-size:11px; color:var(--dim); }
+  #cv { flex:1; width:100%; touch-action:none; display:block; }
+  #msg { position:fixed; left:50%; top:38%; transform:translate(-50%,-50%); text-align:center; z-index:5; background:rgba(11,14,20,.94); border:1px solid var(--dim); padding:22px 26px; border-radius:12px; max-width:88%; }
+  #msg h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+  #msg p { font-size:13px; line-height:1.55; color:var(--fg); }
+  #msg button { margin-top:14px; background:var(--acc); color:#082030; border:0; padding:10px 22px; font-size:15px; border-radius:8px; font-weight:bold; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div>ур. <span class="val" id="lv">1</span></div>
+    <div>шаги <span class="val" id="st">0</span>/<span class="val" id="sm">60</span></div>
+    <div>время <span class="val" id="tm">90</span></div>
+    <div>счёт <span class="val" id="sc">0</span></div>
+  </div>
+  <div id="hint">тап в сторону = шаг. слышишь резонаторы по ф и задержке. найди выход (высокая f).</div>
+  <canvas id="cv"></canvas>
+</div>
+<div id="msg">
+  <h1>Резонансный лабиринт</h1>
+  <p>Лабиринт <b>невидим</b>. Шагай (тап вверх/вниз/влево/вправо).<br>
+  Каждый шаг — импульс. Резонаторы отвечают: <b>тон = f</b>, <b>задержка = расстояние</b>.<br>
+  Стены невидимы: «тук» = удар о стену, шаг не состоялся.<br>
+  Выход — резонатор с <b>самой высокой f</b>. Дойди до него.<br>
+  На ур.5+ резонаторы «дышат» (f меняется), на ур.7+ стены исчезают/появляются.</p>
+  <button id="start">Играть</button>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W, H;
+function resize() {
+  W = cv.width = cv.clientWidth;
+  H = cv.height = cv.clientHeight;
+}
+window.addEventListener('resize', resize);
+
+// --- Audio ---
+let AC = null;
+function audio() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  return AC;
+}
+function beep(freq, dur, gain, type) {
+  try {
+    const ac = audio(), o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g).connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  } catch(e) {}
+}
+function noise(dur, gain) {
+  try {
+    const ac = audio(), len = ac.sampleRate * dur, buf = ac.createBuffer(1, len, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const s = ac.createBufferSource(), g = ac.createGain();
+    s.buffer = buf; g.gain.value = gain;
+    s.connect(g).connect(ac.destination); s.start();
+  } catch(e) {}
+}
+
+// --- Perlin-like noise (simple value noise) ---
+function makeNoise(seed) {
+  const grid = [];
+  const S = 64;
+  let s = seed;
+  function rnd() { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }
+  for (let i = 0; i < S * S; i++) grid.push(rnd());
+  function at(x, y) {
+    const xi = Math.floor(x) & (S-1), yi = Math.floor(y) & (S-1);
+    const xf = x - Math.floor(x), yf = y - Math.floor(y);
+    const a = grid[yi * S + xi], b = grid[yi * S + ((xi+1)&(S-1))];
+    const c = grid[((yi+1)&(S-1)) * S + xi], dd = grid[((yi+1)&(S-1)) * S + ((xi+1)&(S-1))];
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    return a*(1-u)*(1-v) + b*u*(1-v) + c*(1-u)*v + dd*u*v;
+  }
+  return function fbm(x, y) {
+    return at(x, y) * 0.5 + at(x*2.1, y*2.1) * 0.3 + at(x*4.3, y*4.3) * 0.2;
+  };
+}
+
+// --- Maze generation (recursive backtracker) ---
+function genMaze(cols, rows, seed) {
+  let s = seed;
+  function rnd() { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }
+  // walls: each cell has [top, right, bottom, left] walls (1=wall)
+  const walls = [];
+  for (let y = 0; y < rows; y++) {
+    walls[y] = [];
+    for (let x = 0; x < cols; x++) walls[y][x] = [1,1,1,1];
+  }
+  const visited = [];
+  for (let y = 0; y < rows; y++) { visited[y] = []; for (let x = 0; x < cols; x++) visited[y][x] = false; }
+  const stack = [[0, 0]];
+  visited[0][0] = true;
+  const dirs = [[0,-1,0,2],[1,0,1,3],[0,1,2,0],[-1,0,3,1]];
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const neighbors = [];
+    for (const [dx,dy,w1,w2] of dirs) {
+      const nx = cx+dx, ny = cy+dy;
+      if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && !visited[ny][nx]) neighbors.push([nx,ny,w1,w2]);
+    }
+    if (!neighbors.length) { stack.pop(); continue; }
+    const [nx, ny, w1, w2] = neighbors[Math.floor(rnd() * neighbors.length)];
+    walls[cy][cx][w1] = 0;
+    walls[ny][nx][w2] = 0;
+    visited[ny][nx] = true;
+    stack.push([nx, ny]);
+  }
+  return walls;
+}
+
+// BFS distance
+function bfsDist(walls, cols, rows, sx, sy, tx, ty) {
+  const dist = [];
+  for (let y = 0; y < rows; y++) { dist[y] = []; for (let x = 0; x < cols; x++) dist[y][x] = -1; }
+  const q = [[sx, sy]];
+  dist[sy][sx] = 0;
+  const dirs = [[0,-1,0,2],[1,0,1,3],[0,1,2,0],[-1,0,3,1]];
+  while (q.length) {
+    const [cx, cy] = q.shift();
+    for (const [dx,dy,w1] of dirs) {
+      if (walls[cy][cx][w1] === 1) continue;
+      const nx = cx+dx, ny = cy+dy;
+      if (nx < 0 || nx >= cols || ny < 0 || ny >= rows || dist[ny][nx] >= 0) continue;
+      dist[ny][nx] = dist[cy][cx] + 1;
+      q.push([nx, ny]);
+    }
+  }
+  return dist[ty][tx];
+}
+
+// --- Game state ---
+let level = 1, score = 0, steps = 0, maxSteps = 60, timeLeft = 90, playing = false;
+let cols, rows, walls, playerX, playerY, resonators, exitR, breathTimer, wallBreathTimer;
+let echoRings = []; // {x, y, f, t, maxR, freq}
+let seed = 12345;
+
+const LEVELS = [
+  { cols:12, rows:12, nRes:4, fSpread:0.3, breath:0,   wallBreath:0,   time:90, steps:60, fakes:0 },
+  { cols:12, rows:12, nRes:4, fSpread:0.3, breath:0,   wallBreath:0,   time:90, steps:60, fakes:0 },
+  { cols:15, rows:15, nRes:6, fSpread:0.2, breath:0,   wallBreath:0,   time:80, steps:50, fakes:2 },
+  { cols:15, rows:15, nRes:6, fSpread:0.2, breath:0,   wallBreath:0,   time:80, steps:50, fakes:2 },
+  { cols:18, rows:18, nRes:7, fSpread:0.2, breath:7,   wallBreath:0,   time:70, steps:45, fakes:2 },
+  { cols:18, rows:18, nRes:7, fSpread:0.2, breath:7,   wallBreath:0,   time:70, steps:45, fakes:2 },
+  { cols:20, rows:20, nRes:8, fSpread:0.2, breath:5,   wallBreath:10,  time:60, steps:40, fakes:3 },
+  { cols:20, rows:20, nRes:8, fSpread:0.2, breath:5,   wallBreath:10,  time:60, steps:40, fakes:3 },
+];
+
+function initLevel() {
+  const L = LEVELS[Math.min(level - 1, 7)];
+  cols = L.cols; rows = L.rows;
+  maxSteps = L.steps;
+  timeLeft = L.time;
+  steps = 0;
+  seed = 1000 + level * 7919;
+  walls = genMaze(cols, rows, seed);
+  playerX = 0; playerY = 0;
+  echoRings = [];
+  breathTimer = 0;
+  wallBreathTimer = 0;
+
+  // Exit: farthest cell from start
+  let ex = cols - 1, ey = rows - 1, bestD = -1;
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const d = bfsDist(walls, cols, rows, 0, 0, x, y);
+    if (d > bestD) { bestD = d; ex = x; ey = y; }
+  }
+  exitR = { x: ex, y: ey, f: 480, baseF: 480 };
+
+  // Resonators: random cells (not start, not exit)
+  let s2 = seed + 42;
+  function rnd() { s2 = (s2 * 1103515245 + 12345) & 0x7fffffff; return s2 / 0x7fffffff; }
+  resonators = [exitR];
+  const used = new Set(['0,0', ex + ',' + ey]);
+  for (let i = 0; i < L.nRes; i++) {
+    let rx, ry, tries = 0;
+    do {
+      rx = Math.floor(rnd() * cols); ry = Math.floor(rnd() * rows);
+      tries++;
+    } while (used.has(rx + ',' + ry) && tries < 200);
+    used.add(rx + ',' + ry);
+    // f: 100-400Hz (exit is 480, always highest)
+    const f = 100 + rnd() * (L.fSpread * 300);
+    resonators.push({ x: rx, y: ry, f: f, baseF: f });
+  }
+  // Fake exits: f close to exit
+  for (let i = 0; i < L.fakes; i++) {
+    let rx, ry, tries = 0;
+    do {
+      rx = Math.floor(rnd() * cols); ry = Math.floor(rnd() * rows);
+      tries++;
+    } while (used.has(rx + ',' + ry) && tries < 200);
+    used.add(rx + ',' + ry);
+    const f = 460 + rnd() * 15; // close to 480
+    resonators.push({ x: rx, y: ry, f: f, baseF: f, fake: true });
+  }
+  updateHUD();
+}
+
+function updateHUD() {
+  document.getElementById('lv').textContent = level;
+  document.getElementById('st').textContent = steps;
+  document.getElementById('sm').textContent = maxSteps;
+  document.getElementById('tm').textContent = Math.ceil(timeLeft);
+  document.getElementById('sc').textContent = score;
+}
+
+// --- Echo system ---
+function emitEcho() {
+  beep(400, 0.05, 0.06); // player ping
+  for (const r of resonators) {
+    const dx = r.x - playerX, dy = r.y - playerY;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    const delay = dist * 100; // ms
+    const gain = Math.max(0.02, 0.15 - dist * 0.008);
+    // Schedule echo sound
+    setTimeout(() => {
+      if (playing) beep(r.f, 0.3, gain);
+    }, delay);
+    // Visual ring
+    echoRings.push({
+      x: r.x, y: r.y, t: 0, maxT: 1.5,
+      freq: r.f, dist: dist,
+      isExit: (r === exitR), isFake: !!r.fake
+    });
+  }
+}
+
+// --- Input ---
+let touchSX, touchSY, touchT;
+cv.addEventListener('pointerdown', e => {
+  touchSX = e.clientX; touchSY = e.clientY; touchT = Date.now();
+});
+cv.addEventListener('pointerup', e => {
+  if (!playing) return;
+  const dx = e.clientX - touchSX, dy = e.clientY - touchSY;
+  const dt = Date.now() - touchT;
+  // Tap = short, no drag
+  if (dt > 400) return;
+  const absX = Math.abs(dx), absY = Math.abs(dy);
+  let dirX = 0, dirY = 0;
+  if (absX < 15 && absY < 15) {
+    // Small tap: try all 4 directions (first open one)
+    const dirs = [[0,-1],[0,1],[-1,0],[1,0]];
+    for (const [dx2, dy2] of dirs) {
+      if (canMove(playerX, playerY, dx2, dy2)) { dirX = dx2; dirY = dy2; break; }
+    }
+  } else if (absX > absY) {
+    dirX = dx > 0 ? 1 : -1;
+  } else {
+    dirY = dy > 0 ? 1 : -1;
+  }
+  tryMove(dirX, dirY);
+});
+
+function canMove(x, y, dx, dy) {
+  const idx = dx === 1 ? 1 : dx === -1 ? 3 : dy === 1 ? 2 : 0;
+  return walls[y][x][idx] === 0;
+}
+
+function tryMove(dx, dy) {
+  if (!playing) return;
+  if (!canMove(playerX, playerY, dx, dy)) {
+    // Hit wall
+    beep(100, 0.1, 0.1, 'square');
+    return;
+  }
+  playerX += dx;
+  playerY += dy;
+  steps++;
+  emitEcho();
+  updateHUD();
+  // Check exit
+  if (playerX === exitR.x && playerY === exitR.y) {
+    win();
+  }
+  // Check steps
+  if (steps >= maxSteps) {
+    lose();
+  }
+}
+
+function win() {
+  playing = false;
+  const bonus = Math.max(0, (maxSteps - steps));
+  const levelScore = Math.floor((1 / Math.max(1, steps)) * 1000 * resonators.length * level) + bonus * 10;
+  score += levelScore;
+  beep(800, 0.2, 0.1);
+  setTimeout(() => beep(400, 0.1, 0.08), 100);
+  setTimeout(() => beep(600, 0.1, 0.08), 200);
+  setTimeout(() => beep(800, 0.15, 0.1), 300);
+  setTimeout(() => {
+    level++;
+    if (level > 8) level = 1;
+    initLevel();
+    playing = true;
+  }, 1500);
+  document.getElementById('hint').textContent = '✓ Выход найден! Счёт +' + levelScore;
+}
+
+function lose() {
+  playing = false;
+  beep(80, 0.5, 0.12, 'sawtooth');
+  document.getElementById('hint').textContent = '✗ Проигрыш. Счёт: ' + score;
+  setTimeout(() => {
+    initLevel();
+    playing = true;
+  }, 2000);
+}
+
+// --- Breathing (level 5+) ---
+function updateBreath(dt) {
+  const L = LEVELS[Math.min(level - 1, 7)];
+  if (L.breath > 0) {
+    breathTimer += dt;
+    if (breathTimer >= L.breath) {
+      breathTimer = 0;
+      // Shift f of non-exit resonators
+      for (const r of resonators) {
+        if (r === exitR) continue;
+        r.f = r.baseF * (1 + (Math.random() - 0.5) * 0.3);
+      }
+      // Subtle sound
+      beep(200 + Math.random() * 200, 0.1, 0.03);
+    }
+  }
+  if (L.wallBreath > 0) {
+    wallBreathTimer += dt;
+    if (wallBreathTimer >= L.wallBreath) {
+      wallBreathTimer = 0;
+      // Toggle 1-2 random walls
+      let s3 = seed + Math.floor(wallBreathTimer * 1000);
+      function rnd() { s3 = (s3 * 1103515245 + 12345) & 0x7fffffff; return s3 / 0x7fffffff; }
+      for (let i = 0; i < 2; i++) {
+        const wx = Math.floor(rnd() * cols), wy = Math.floor(rnd() * rows);
+        const wi = Math.floor(rnd() * 4);
+        // Toggle wall (careful: don't block exit path entirely - just toggle)
+        walls[wy][wx][wi] = walls[wy][wx][wi] === 1 ? 0 : 1;
+      }
+    }
+  }
+}
+
+// --- Render ---
+function render() {
+  ctx.fillStyle = '#0b0e14';
+  ctx.fillRect(0, 0, W, H);
+  const cellW = W / cols, cellH = H / rows;
+  const cx = (x) => (x + 0.5) * cellW;
+  const cy = (y) => (y + 0.5) * cellH;
+
+  // Faint grid
+  ctx.strokeStyle = 'rgba(58,70,86,0.15)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x <= cols; x++) {
+    ctx.beginPath(); ctx.moveTo(x * cellW, 0); ctx.lineTo(x * cellW, H); ctx.stroke();
+  }
+  for (let y = 0; y <= rows; y++) {
+    ctx.beginPath(); ctx.moveTo(0, y * cellH); ctx.lineTo(W, y * cellH); ctx.stroke();
+  }
+
+  // Echo rings
+  for (const ring of echoRings) {
+    ring.t += 0.016;
+    if (ring.t > ring.maxT) continue;
+    const prog = ring.t / ring.maxT;
+    const r = prog * Math.max(cellW, cellH) * 2;
+    const alpha = (1 - prog) * 0.6;
+    const color = ring.isExit ? 'rgba(110,231,183,' : ring.isFake ? 'rgba(248,113,113,' : 'rgba(125,211,252,';
+    ctx.strokeStyle = color + alpha + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx(ring.x), cy(ring.y), r, 0, Math.PI * 2);
+    ctx.stroke();
+    // Frequency label
+    if (prog < 0.5) {
+      ctx.fillStyle = color + (1 - prog) + ')';
+      ctx.font = '10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(Math.round(ring.freq) + 'Hz', cx(ring.x), cy(ring.y) - r - 4);
+    }
+  }
+  echoRings = echoRings.filter(r => r.t <= r.maxT);
+
+  // Player
+  ctx.fillStyle = '#7dd3fc';
+  ctx.beginPath();
+  ctx.arc(cx(playerX), cy(playerY), Math.min(cellW, cellH) * 0.3, 0, Math.PI * 2);
+  ctx.fill();
+  // Player glow
+  ctx.fillStyle = 'rgba(125,211,252,0.15)';
+  ctx.beginPath();
+  ctx.arc(cx(playerX), cy(playerY), Math.min(cellW, cellH) * 0.6, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// --- Game loop ---
+let lastTime = 0;
+function loop(ts) {
+  if (!lastTime) lastTime = ts;
+  const dt = (ts - lastTime) / 1000;
+  lastTime = ts;
+  if (playing) {
+    timeLeft -= dt;
+    if (timeLeft <= 0) {
+      timeLeft = 0;
+      lose();
+    }
+    updateBreath(dt);
+    updateHUD();
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+// --- Start ---
+document.getElementById('start').addEventListener('click', () => {
+  document.getElementById('msg').style.display = 'none';
+  audio();
+  resize();
+  initLevel();
+  playing = true;
+  requestAnimationFrame(loop);
+});
+</script>
+<script src="games-nav.js"></script>
+</body>
+</html>
