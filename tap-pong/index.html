@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🏓 Tap Pong</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏓</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; --danger:#ff4466; --p1:#00ff88; --p2:#ff4466; }
+* { box-sizing:border-box; margin:0; padding:0; }
+html, body { height:100%; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:10px; -webkit-tap-highlight-color:transparent; user-select:none; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.hud { display:flex; gap:20px; margin-bottom:10px; font-size:15px; }
+.hud b { color:var(--acc); }
+.hud .b1 { color:var(--p1); } .hud .b2 { color:var(--p2); }
+.wrap { position:relative; width:100%; max-width:440px; aspect-ratio:4/3; }
+canvas { width:100%; height:100%; border-radius:12px; border:2px solid var(--border); background:#0f0f1a; display:block; }
+.overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(10,10,15,0.88); border-radius:12px; z-index:2; }
+.overlay h2 { font-size:26px; color:var(--acc); margin-bottom:10px; }
+.overlay p { font-size:15px; color:var(--fg); margin-bottom:18px; text-align:center; padding:0 20px; line-height:1.5; }
+.btn { padding:13px 34px; background:var(--acc); color:var(--bg); border:none; border-radius:10px; font-size:17px; font-weight:bold; cursor:pointer; }
+.btn:active { transform:scale(0.96); }
+.hidden { display:none !important; }
+.hint { font-size:12px; color:#8a8f9c; margin-top:10px; text-align:center; }
+</style>
+</head>
+<body>
+<h1>🏓 Tap Pong</h1>
+<div class="hud">
+  <div class="b1">Ты: <b id="s1">0</b></div>
+  <div class="b2">Бот: <b id="s2">0</b></div>
+  <div>Рекорд: <b id="best">0</b></div>
+</div>
+<div class="wrap">
+<canvas id="c"></canvas>
+<div class="overlay" id="ovStart">
+<h2>🏓 Tap Pong</h2>
+<p>Мяч летит к тебе — <b>тапни по своей половине</b>, чтобы отбить.<br>Первый до 5 побед. Не пропусти мяч!</p>
+<button class="btn" id="btnStart">Старт</button>
+</div>
+<div class="overlay hidden" id="ovEnd">
+<h2 id="endTitle">Конец</h2>
+<p id="endScore"></p>
+<button class="btn" id="btnRestart">Ещё раз</button>
+</div>
+</div>
+<div class="hint">Тап/клик по своей половине • Бот — твоя оппонентка</div>
+<script>
+const W=440, H=330, WIN=5, BALL_R=8, PADDLE_W=10, PADDLE_H=60, PADDLE_GAP=12;
+const c=document.getElementById('c'), ctx=c.getContext('2d');
+const s1El=document.getElementById('s1'), s2El=document.getElementById('s2'), bestEl=document.getElementById('best');
+const ovStart=document.getElementById('ovStart'), ovEnd=document.getElementById('ovEnd');
+const endTitle=document.getElementById('endTitle'), endScore=document.getElementById('endScore');
+let dpr=Math.min(2, window.devicePixelRatio||1);
+c.width=W*dpr; c.height=H*dpr; ctx.scale(dpr,dpr);
+
+let best=parseInt(localStorage.getItem('tappong_best')||'0');
+bestEl.textContent=best;
+
+let ball, p1, p2, score1, score2, running=false, aiSkill=0.06, rally=0, trail=[], serveDir=1, serveTimer=0;
+
+function resetBall(dir){
+  ball={x:W/2, y:H/2, vx:0, vy:0, speed:5.2, dir:dir};
+  trail=[]; rally=0;
+}
+function startServe(){
+  const a=(Math.random()*0.6-0.3);
+  ball.vx=Math.cos(a)*ball.speed*serveDir;
+  ball.vy=Math.sin(a)*ball.speed;
+}
+function init(){
+  score1=0; score2=0; rally=0; aiSkill=0.06;
+  p1={x:PADDLE_GAP, y:H/2-PADDLE_H/2};
+  p2={x:W-PADDLE_GAP-PADDLE_W, y:H/2-PADDLE_H/2};
+  serveDir=1;
+  resetBall(serveDir);
+  updateHud();
+}
+function updateHud(){ s1El.textContent=score1; s2El.textContent=score2; }
+
+function movePaddle(p, targetY, speed){
+  const center=p.y+PADDLE_H/2;
+  const diff=targetY-center;
+  const max=speed;
+  if(Math.abs(diff)<=max){ p.y+=diff; }
+  else { p.y+=Math.sign(diff)*max; }
+  p.y=Math.max(4, Math.min(H-PADDLE_H-4, p.y));
+}
+
+function playerHit(){
+  // player is left side: paddle at p1, ball must overlap
+  const bx=ball.x, by=ball.y;
+  const pl=p1.x+PADDLE_W, pt=p1.y, pb=p1.y+PADDLE_H;
+  if(bx-BALL_R<=pl && bx+BALL_R>=p1.x && by>=pt-BALL_R && by<=pb+BALL_R && ball.vx<0){
+    const rel=(by-(p1.y+PADDLE_H/2))/(PADDLE_H/2);
+    const ang=rel*0.9; // max ~51deg
+    ball.speed=Math.min(11, ball.speed+0.35);
+    ball.vx=Math.cos(ang)*ball.speed;
+    ball.vy=Math.sin(ang)*ball.speed;
+    ball.x=pl+BALL_R+0.5;
+    rally++;
+    flash=1;
+  }
+}
+function botHit(){
+  const pr=p2.x, pt=p2.y, pb=p2.y+PADDLE_H;
+  if(bx2()>=pr-PADDLE_W && ball.x-BALL_R<=pr+PADDLE_W && ball.y>=pt-BALL_R && ball.y<=pb+BALL_R && ball.vx>0){
+    const rel=(ball.y-(p2.y+PADDLE_H/2))/(PADDLE_H/2);
+    const ang=rel*0.9;
+    ball.speed=Math.min(11, ball.speed+0.35);
+    ball.vx=-Math.cos(ang)*ball.speed;
+    ball.vy=Math.sin(ang)*ball.speed;
+    ball.x=pr-PADDLE_W-BALL_R-0.5;
+    rally++;
+  }
+}
+function bx2(){ return ball.x; }
+
+let flash=0;
+function step(){
+  if(serveTimer>0){ serveTimer--; if(serveTimer===0) startServe(); }
+  else {
+    ball.x+=ball.vx; ball.y+=ball.vy;
+  }
+  // walls
+  if(ball.y-BALL_R<0){ ball.y=BALL_R; ball.vy=-ball.vy; }
+  if(ball.y+BALL_R>H){ ball.y=H-BALL_R; ball.vy=-ball.vy; }
+
+  // bot AI
+  let target;
+  if(ball.vx>0){
+    target=ball.y + (Math.random()-0.5)*10;
+    // difficulty: add error that shrinks as rally grows
+    const err=(1-aiSkill)* (Math.random()-0.5)*PADDLE_H*0.9;
+    target+=err;
+    movePaddle(p2, target, 3.4+aiSkill*3);
+  } else {
+    movePaddle(p2, H/2, 2.5);
+  }
+
+  playerHit();
+  botHit();
+
+  // trail
+  trail.push({x:ball.x,y:ball.y});
+  if(trail.length>10) trail.shift();
+
+  // scoring
+  if(ball.x<-20){
+    score2++; updateHud(); onScore();
+  } else if(ball.x>W+20){
+    score1++; updateHud(); onScore();
+  }
+
+  if(flash>0) flash-=0.08;
+}
+function onScore(){
+  // ramp bot
+  aiSkill=Math.min(0.12, aiSkill+0.004);
+  const winner = score1>=WIN?1:(score2>=WIN?2:0);
+  if(winner){
+    endGame(winner);
+    return;
+  }
+  serveDir = -serveDir;
+  resetBall(serveDir);
+  serveTimer=30;
+}
+function endGame(winner){
+  running=false;
+  const won = winner===1;
+  endTitle.textContent = won? '🎉 Победа!' : '💀 Поражение';
+  endTitle.style.color = won? 'var(--acc)':'var(--danger)';
+  const final = won? score1:score2;
+  if(won && score1>best){ best=score1; localStorage.setItem('tappong_best',best); bestEl.textContent=best; }
+  endScore.innerHTML=`Счёт: <b style="color:var(--p1)">${score1}</b> — <b style="color:var(--p2)">${score2}</b><br>Рекорд: ${best}`;
+  ovEnd.classList.remove('hidden');
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // center line
+  ctx.strokeStyle='#2a2a4a'; ctx.setLineDash([6,8]); ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(W/2,8); ctx.lineTo(W/2,H-8); ctx.stroke(); ctx.setLineDash([]);
+  // trail
+  for(let i=0;i<trail.length;i++){
+    const t=trail[i]; const a=(i/trail.length)*0.35;
+    ctx.fillStyle=`rgba(0,255,136,${a})`;
+    ctx.beginPath(); ctx.arc(t.x,t.y,BALL_R*(0.5+i*0.05),0,7); ctx.fill();
+  }
+  // paddles
+  ctx.fillStyle=flash>0? `rgba(0,255,136,${0.6+flash*0.4})` : 'var(--p1)';
+  ctx.fillStyle='#00ff88';
+  roundRect(p1.x,p1.y,PADDLE_W,PADDLE_H,4);
+  ctx.fillStyle='#ff4466';
+  roundRect(p2.x,p2.y,PADDLE_W,PADDLE_H,4);
+  // ball
+  ctx.fillStyle='#fff';
+  ctx.shadowColor='#00ff88'; ctx.shadowBlur=12;
+  ctx.beginPath(); ctx.arc(ball.x,ball.y,BALL_R,0,7); ctx.fill();
+  ctx.shadowBlur=0;
+}
+function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); ctx.fill(); }
+
+let raf;
+function loop(){ if(!running) return; step(); draw(); raf=requestAnimationFrame(loop); }
+
+function startGame(){
+  ovStart.classList.add('hidden'); ovEnd.classList.add('hidden');
+  init(); serveTimer=30; running=true;
+  cancelAnimationFrame(raf); loop();
+}
+
+document.getElementById('btnStart').addEventListener('click', startGame);
+document.getElementById('btnRestart').addEventListener('click', startGame);
+
+// input: tap left half
+function handleTap(cx, cy){
+  if(!running) return;
+  const rect=c.getBoundingClientRect();
+  const x=(cx-rect.left)/rect.width*W;
+  const y=(cy-rect.top)/rect.height*H;
+  if(x < W/2){
+    // move paddle toward tap y
+    p1.y = Math.max(4, Math.min(H-PADDLE_H-4, y-PADDLE_H/2));
+    playerHit();
+  }
+}
+c.addEventListener('pointerdown', e=>{ e.preventDefault(); handleTap(e.clientX,e.clientY); });
+// keyboard: up/down
+document.addEventListener('keydown', e=>{
+  if(!running) return;
+  if(e.key==='ArrowUp') p1.y=Math.max(4,p1.y-22);
+  if(e.key==='ArrowDown') p1.y=Math.min(H-PADDLE_H-4,p1.y+22);
+});
+// initial draw
+init(); draw();
+</script>
+</body>
+</html>

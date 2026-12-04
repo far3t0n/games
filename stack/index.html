@@ -61,12 +61,12 @@ function shade(hue) {
   return `hsl(${hue}, 70%, ${l}%)`;
 }
 
-function addBlock(x, w, cls) {
+function addBlock(x, w, cls, bottom) {
   const el = document.createElement('div');
   el.className = 'block' + (cls ? ' ' + cls : '');
   el.style.width = w + 'px';
   el.style.left = x + 'px';
-  el.style.bottom = '40px';
+  el.style.bottom = (bottom !== undefined ? bottom : 40) + 'px';
   el.style.background = shade(score);
   board.appendChild(el);
   return el;
