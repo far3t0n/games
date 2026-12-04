@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Приливный жемчуг (tidal-pearl)</title>
+<style>
+  :root { --bg:#0b0e14; --fg:#cfd8e3; --acc:#7dd3fc; --warn:#f87171; --dim:#3a4656; --good:#6ee7b7; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,monospace; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; flex-direction:column; }
+  #hud { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; font-size:13px; gap:6px; flex-wrap:wrap; }
+  #hud .val { color:var(--acc); font-weight:bold; }
+  #hud .bad { color:var(--warn); }
+  #phasebar { height:8px; background:var(--dim); margin:0 12px 4px; border-radius:4px; overflow:hidden; position:relative; }
+  #phasebar i { display:block; height:100%; width:0%; background:var(--good); transition:width .1s, background .2s; }
+  #hint { padding:0 12px 4px; font-size:11px; color:var(--dim); }
+  #cv { flex:1; width:100%; touch-action:none; display:block; }
+  #msg { position:fixed; left:50%; top:38%; transform:translate(-50%,-50%); text-align:center; z-index:5; background:rgba(11,14,20,.94); border:1px solid var(--dim); padding:22px 26px; border-radius:12px; max-width:88%; }
+  #msg h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+  #msg p { font-size:13px; line-height:1.55; color:var(--fg); }
+  #msg button { margin-top:14px; background:var(--acc); color:#082030; border:0; padding:10px 22px; font-size:15px; border-radius:8px; font-weight:bold; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div>ур. <span class="val" id="lv">1</span></div>
+    <div>противофаза <span class="val" id="ph">0%</span></div>
+    <div>удержание <span class="val" id="kt">0/10с</span></div>
+    <div>ходы <span class="val" id="mv">8</span></div>
+    <div>счёт <span class="val" id="sc">0</span></div>
+  </div>
+  <div id="phasebar"><i id="pfill"></i></div>
+  <div id="hint">тап-тап по бусине: выше/ниже по цепочке. фаза скачет.</div>
+  <canvas id="cv"></canvas>
+</div>
+<div id="msg">
+  <h1>Приливный жемчуг</h1>
+  <p>Перекладывай бусины вдоль цепочек-маятников (тап-тап — выше/ниже).<br>
+  Масса меняет период и фазу — <b>эффект зависит от текущего качания</b>.<br>
+  Заставь соседей качаться <b>в противофазе</b> и удерживай K секунд.<br>
+  Ходы ограничены. На ур.5+ маятники связаны — настройка размывается.</p>
+  <button id="start">Играть</button>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W,H,CX,CY;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W*dpr; cv.height = H*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  CX = W/2; CY = H/2;
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- AUDIO ----------
+let AC = null, masterGain = null;
+function audio(){
+  if (AC) { if (AC.state==='suspended') AC.resume(); return; }
+  AC = new (window.AudioContext||window.webkitAudioContext)();
+  masterGain = AC.createGain(); masterGain.gain.value = 0.5; masterGain.connect(AC.destination);
+}
+function tone(f, dur, type, gain, slideTo){
+  if (!AC) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type||'sine'; o.frequency.value = f;
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), AC.currentTime+dur);
+  g.gain.value = gain||0.05;
+  g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+dur);
+  o.connect(g); g.connect(masterGain);
+  o.start(); o.stop(AC.currentTime+dur+0.02);
+}
+const SFX = {
+  click: (heavy) => tone(heavy?200:300, 0.04, 'square', 0.05),
+  zume: () => tone(600, 0.12, 'sine', 0.03),
+  flow: () => tone(150, 0.3, 'sine', 0.02),
+  arp: () => { [400,600,800].forEach((f,i)=>setTimeout(()=>tone(f,0.15,'sine',0.05), i*90)); },
+  fail: () => tone(100, 0.4, 'sine', 0.08, 50),
+  over: () => tone(80, 0.6, 'sine', 0.1, 40),
+  ping: (f) => tone(f, 0.1, 'sine', 0.03),
+};
+
+// ---------- LEVELS ----------
+function LV(n){
+  const pend = n>=7 ? 5 : (n>=3 ? 4 : 3);
+  const K = n>=7 ? 8 : (n>=3 ? 7 : 8);
+  const L = n<=2 ? 10 : n<=4 ? 15 : n<=6 ? 20 : 25;
+  const coupling = n>=5 ? (n>=7 ? 0.5 : 0.8) : 0;
+  const heavyCount = n>=7 ? 2 : 0;
+  const beadsMin = n<=2 ? 1 : n<=4 ? 2 : 3;
+  const beadsMax = n<=2 ? 2 : n<=4 ? 3 : n>=7 ? 5 : 4;
+  return { pend, K, L, coupling, heavyCount, beadsMin, beadsMax };
+}
+
+// ---------- GAME STATE ----------
+let level=1, score=0, moves=0, running=false, gameOver=false;
+let pends=[], flowTimer=0, holdT=0, antiphasePct=0, zumePlayed=false;
+const G = 9.8;
+
+function makePends(n, cfg){
+  const arr=[];
+  const nBeads = cfg.pend;
+  // distribute beads
+  for (let i=0;i<nBeads;i++){
+    const count = cfg.beadsMin + Math.floor(Math.random()*(cfg.beadsMax-cfg.beadsMin+1));
+    const segs = 6;
+    const beads=[];
+    let heavyUsed = 0;
+    for (let b=0;b<count;b++){
+      // spread positions
+      let seg = 1 + Math.floor(b*(segs-1)/Math.max(1,count-1)) + (Math.random()<0.5?0:1);
+      seg = Math.max(1, Math.min(segs, seg));
+      let mass = 1;
+      if (cfg.heavyCount > heavyUsed && Math.random()<0.5) { mass=2; heavyUsed++; }
+      beads.push({seg, mass});
+    }
+    // ensure heavy count distributed if requested
+    arr.push({segs, beads, phi: Math.random()*Math.PI*0.4 - 0.2, dphi: 0, I:1, gL:1, T:0, baseT:0, heavy: heavyUsed});
+  }
+  // assign heavy deterministically-ish: mark beads
+  let totalHeavy = 0;
+  for (const p of arr) for (const b of p.beads) if (b.mass===2) totalHeavy++;
+  return arr;
+}
+
+function pendProps(p){
+  // I = sum m*s^2, M, Lcm
+  let I=0, M=0, Ml=0;
+  for (const b of p.beads){ I += b.mass*b.seg*b.seg; M += b.mass; Ml += b.mass*b.seg; }
+  p.I = I; p.M = M; p.Lcm = M>0 ? Ml/M : 1;
+  // T = 2*pi*sqrt(I/(M*g*Lcm)), scaled to seconds (visual)
+  const T = 2*Math.PI*Math.sqrt(p.I/(p.M*G*p.Lcm)) * 0.25;
+  p.T = T;
+  if (!p.baseT) p.baseT = T;
+}
+
+function phaseDiff(a,b){
+  let d = (a - b) % (2*Math.PI);
+  if (d < 0) d += 2*Math.PI;
+  if (d > Math.PI) d = 2*Math.PI - d;
+  if (d > Math.PI) d = 2*Math.PI - d;
+  return d; // 0..PI
+}
+// antiphase target for adjacent: diff in [2PI/3, 4PI/3] i.e. normalized 120-240
+function antiphaseScore(){
+  let good=0, total=0;
+  for (let i=0;i<pends.length-1;i++){
+    let d = phaseDiff(pends[i].phi, pends[i+1].phi);
+    // antiphase means d near PI (180deg), tolerance band
+    const band = Math.abs(d - Math.PI) < 0.5; // ~30 deg tolerance
+    if (band) good++;
+    total++;
+  }
+  return total>0 ? good/total : 0;
+}
+function antiPct(){
+  // continuous measure: 1 at 180deg, 0 at 0/360
+  let s=0;
+  for (let i=0;i<pends.length-1;i++){
+    let d = phaseDiff(pends[i].phi, pends[i+1].phi);
+    s += Math.max(0, Math.cos(d - Math.PI)); // cos(d-PI): 1 at d=PI
+  }
+  s /= Math.max(1,pends.length-1);
+  return Math.max(0, Math.min(1, s));
+}
+
+function startLevel(n){
+  level=n;
+  const cfg = LV(n);
+  pends = makePends(cfg.pend, cfg);
+  for (const p of pends) pendProps(p);
+  moves = cfg.K;
+  holdT = 0;
+  antiphasePct = 0;
+  zumePlayed = false;
+  flowTimer = 0;
+  running = true; gameOver = false;
+  document.getElementById('msg').style.display='none';
+  updateHUD();
+}
+
+function updateHUD(){
+  const cfg = LV(level);
+  document.getElementById('lv').textContent = level;
+  const ap = Math.round(antiPct()*100);
+  document.getElementById('ph').textContent = ap+'%';
+  document.getElementById('kt').textContent = Math.floor(holdT)+'/'+cfg.L+'с';
+  const mv = document.getElementById('mv');
+  mv.textContent = moves;
+  mv.className = 'val' + (moves<=2 ? ' bad' : '');
+  document.getElementById('sc').textContent = score;
+  const pf = document.getElementById('pfill');
+  pf.style.width = ap+'%';
+  pf.style.background = ap>70 ? 'var(--good)' : ap>40 ? 'var(--acc)' : 'var(--warn)';
+}
+
+// ---------- INPUT ----------
+let pStart=null, pMove=null, moved=false;
+function pt(e){ const r=cv.getBoundingClientRect(); return {x:e.clientX-r.left, y:e.clientY-r.top}; }
+cv.addEventListener('pointerdown', e=>{ e.preventDefault(); pStart=pt(e); pMove=pt(e); moved=false; });
+cv.addEventListener('pointermove', e=>{
+  if(!pStart) return; e.preventDefault(); pMove=pt(e);
+  if (Math.hypot(pMove.x-pStart.x, pMove.y-pStart.y) > 18) moved=true;
+});
+cv.addEventListener('pointerup', e=>{
+  if(!pStart) return; e.preventDefault();
+  if (moved && running && !gameOver && pMove) {
+    // find closest bead to swipe midpoint, determine direction
+    const mx=(pStart.x+pMove.x)/2, my=(pStart.y+pMove.y)/2;
+    const dx=pMove.x-pStart.x, dy=pMove.y-pStart.y;
+    let best=-1, bd=1e9;
+    const px=[];
+    for (let pi=0;pi<pends.length;pi++){
+      const p=pends[pi];
+      for (let bi=0;bi<p.beads.length;bi++){
+        const pos=beadPos(pi,bi);
+        const d=Math.hypot(pos.x-mx,pos.y-my);
+        if(d<bd){bd=d;best=pi*100+bi;}
+        px.push(pos);
+      }
+    }
+    if (best>=0 && bd<44){
+      const pi=Math.floor(best/100), bi=best%100;
+      const p=pends[pi];
+      const b=p.beads[bi];
+      // direction: if swipe upward (dy<0) -> up (seg-1), downward -> down (seg+1)
+      // if mostly horizontal, use sign of dy with threshold, else nearest end
+      let dir;
+      if (Math.abs(dy) > Math.abs(dx)*0.4) dir = dy<0 ? -1 : 1;
+      else dir = b.seg < p.segs/2 ? 1 : -1;
+      const ns = b.seg + dir;
+      if (ns>=1 && ns<=p.segs && b.seg!==ns){
+        if (moves>0){
+          b.seg = ns;
+          moves--;
+          // phase jump: keep current angle, velocity rescales with new period
+          const oldT=p.T; pendProps(p);
+          p.dphi = p.dphi * (oldT/p.T); // angular momentum-ish
+          SFX.click(b.mass===2);
+          // small phase kick based on state (nonlinear feel)
+          p.phi += (Math.random()-0.5)*0.15 * (b.mass===2?1.5:1);
+          updateHUD();
+        }
+      }
+    }
+  }
+  pStart=null; pMove=null;
+});
+
+function beadPos(pi,bi){
+  const p=pends[pi];
+  const topY = CY - 70;
+  const bottomY = CY + 70;
+  const px = CX + (pi-(pends.length-1)/2)*(Math.min(W,420)/pends.length)*0.95;
+  const len = bottomY-topY;
+  const sway = Math.sin(p.phi)*len*0.22;
+  // pendulum tip: angle from vertical
+  const tipX = px + Math.sin(p.phi)*len*0.45;
+  const tipY = topY + Math.cos(p.phi)*len*0.45;
+  // bead at fraction b.seg/p.segs along the arm from pivot
+  const f = p.beads[bi].seg/p.segs;
+  return { x: px + (tipX-px)*f, y: topY + (tipY-topY)*f, pivot:{x:px,y:topY}, tip:{x:tipX,y:tipY} };
+}
+
+// ---------- SIM ----------
+let lastT=performance.now();
+function loop(){
+  const now=performance.now();
+  let dt=(now-lastT)/1000; lastT=now;
+  if (dt>0.05) dt=0.05;
+  if (running && !gameOver){
+    for (const p of pends){
+      pendProps(p);
+      const w = 2*Math.PI/p.T;
+      // damping
+      p.dphi *= (1 - 0.15*dt);
+      p.dphi += (-w*w*Math.sin(p.phi)) * dt;
+      p.phi += p.dphi*dt;
+    }
+    // coupling: energy transfer between neighbors
+    const cfg=LV(level);
+    if (cfg.coupling>0){
+      flowTimer += dt;
+      if (flowTimer > cfg.coupling){
+        flowTimer=0;
+        for (let i=0;i<pends.length-1;i++){
+          const a=pends[i], b=pends[i+1];
+          const tr = (a.dphi - b.dphi)*0.08;
+          a.dphi -= tr; b.dphi += tr;
+        }
+        SFX.flow();
+      }
+    }
+    // antiphase hold
+    const ap = antiPct();
+    antiphasePct = ap;
+    if (ap > 0.7){
+      if (!zumePlayed){ SFX.zume(); zumePlayed=true; }
+      holdT += dt;
+      const cfg2=LV(level);
+      if (holdT >= cfg2.L){
+        // level complete
+        score += Math.round(cfg2.L*10 + ap*5);
+        SFX.arp();
+        if (level>=8){
+          gameOver=true; running=false;
+          showMsg('Победа!', 'Все 8 уровней пройдены. Счёт: '+score, 'Заново');
+        } else {
+          const nl = level+1;
+          setTimeout(()=>startLevel(nl), 900);
+        }
+      }
+    } else {
+      if (zumePlayed){ zumePlayed=false; }
+      if (holdT>2) holdT = Math.max(0, holdT - dt*2); // decay slowly
+      if (ap < 0.3 && holdT > 4){
+        // broken too long
+        SFX.fail();
+        score = Math.max(0, score-20);
+        holdT=0;
+        startLevel(level);
+      }
+    }
+    if (moves<=0 && holdT < LV(level).L){
+      // no moves left and not finished
+      SFX.over();
+      gameOver=true; running=false;
+      score = Math.max(0, score-10);
+      showMsg('Нет ходов', 'Противофаза не удержана. Счёт: '+score, 'Ещё раз');
+    }
+    updateHUD();
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function showMsg(title,text,btn){
+  const m=document.getElementById('msg');
+  m.querySelector('h1').textContent=title;
+  m.querySelector('p').textContent=text;
+  m.querySelector('button').textContent=btn;
+  m.style.display='block';
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  const cfg=LV(level);
+  const topY=CY-70, bottomY=CY+70;
+  for (let pi=0;pi<pends.length;pi++){
+    const p=pends[pi];
+    const pos=beadPos(pi,0);
+    const px=pos.pivot.x, py=pos.pivot.y;
+    const tip=pos.tip;
+    // antiphase color for this pendulum vs prev
+    let col='#7dd3fc';
+    if (pi>0){
+      const d=phaseDiff(pends[pi-1].phi, p.phi);
+      const near=Math.abs(d-Math.PI)<0.5;
+      col = near ? '#6ee7b7' : '#f87171';
+    }
+    // arm
+    ctx.strokeStyle='rgba(125,211,252,0.35)';
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(px,py); ctx.lineTo(tip.x,tip.y); ctx.stroke();
+    // pivot
+    ctx.fillStyle='#3a4656';
+    ctx.beginPath(); ctx.arc(px,py,4,0,7); ctx.fill();
+    // coupling link
+    if (pi>0 && cfg.coupling>0){
+      const prev=beadPos(pi-1,0).tip;
+      ctx.strokeStyle='rgba(110,231,183,0.25)';
+      ctx.setLineDash([3,5]);
+      ctx.beginPath(); ctx.moveTo(prev.x,prev.y); ctx.lineTo(tip.x,tip.y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    // beads
+    for (let bi=0;bi<p.beads.length;bi++){
+      const bp=beadPos(pi,bi);
+      const r = 6 + p.beads[bi].mass*3;
+      const g=ctx.createRadialGradient(bp.x,bp.y,0,bp.x,bp.y,r*1.5);
+      g.addColorStop(0,p.beads[bi].mass===2?'#fca5a5':'#e0f2fe');
+      g.addColorStop(0.5,p.beads[bi].mass===2?'#f87171':'#7dd3fc');
+      g.addColorStop(1,'rgba(125,211,252,0)');
+      ctx.fillStyle=g;
+      ctx.beginPath(); ctx.arc(bp.x,bp.y,r*1.5,0,7); ctx.fill();
+      ctx.fillStyle=p.beads[bi].mass===2?'#fecaca':'#f0f9ff';
+      ctx.beginPath(); ctx.arc(bp.x,bp.y,r*0.5,0,7); ctx.fill();
+    }
+    // phase indicator arc
+    ctx.strokeStyle=col;
+    ctx.lineWidth=3;
+    ctx.beginPath();
+    ctx.arc(px,py,14,-Math.PI/2,-Math.PI/2+p.phi, p.phi<0);
+    ctx.stroke();
+  }
+  // antiphase progress text
+  ctx.fillStyle = antiphasePct>0.7?'#6ee7b7':'#f87171';
+  ctx.font='12px monospace';
+  ctx.textAlign='center';
+  ctx.fillText('противофаза '+(antiphasePct*100).toFixed(0)+'%', CX, H-12);
+}
+
+document.getElementById('start').onclick = () => {
+  audio();
+  score=0;
+  startLevel(1);
+};
+requestAnimationFrame(loop);
+</script>
+<script src="games-nav.js"></script>
+</body>
+</html>
