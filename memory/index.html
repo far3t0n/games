@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🧠 Memory</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧠</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#aa66ff; --card:#1a1a2e; --border:#2a2a4a; --card-back:#2a2a4a; --card-front:#1a1a2e; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#stats { display:flex; justify-content:space-between; margin-bottom:12px; font-size:14px; color:#888; }
+#score { color:var(--acc); font-weight:bold; }
+#moves { color:#666; }
+.grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+.card { width:100%; aspect-ratio:1; perspective:300px; cursor:pointer; position:relative; }
+.card-inner { width:100%; height:100%; position:relative; transition:transform 0.3s ease; transform-style:preserve-3d; }
+.card.flipped .card-inner { transform:rotateY(180deg); }
+.card.matched .card-inner { transform:rotateY(180deg); }
+.card-face { position:absolute; width:100%; height:100%; backface-visibility:hidden; border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:28px; }
+.card-back { background:var(--card-back); border:2px solid var(--border); }
+.card-front { background:var(--card-front); border:2px solid var(--acc); transform:rotateY(180deg); }
+.card.matched .card-front { border-color:#44ff44; }
+.card.matched { pointer-events:none; }
+#status { text-align:center; margin-top:12px; font-size:14px; color:#888; min-height:20px; }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:#fff; border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🧠 Memory</h1>
+<div class="game">
+    <div id="stats">
+        <span>Пары: <span id="score">0</span>/6</span>
+        <span>Ходы: <span id="moves">0</span></span>
+    </div>
+    <div class="grid" id="grid"></div>
+    <div id="status">Найди все пары!</div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const grid = document.getElementById('grid');
+const scoreEl = document.getElementById('score');
+const movesEl = document.getElementById('moves');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+
+const EMOJIS = ['🍎','🍌','🍇','🍊','🍓','🍒'];
+let firstCard = null, secondCard = null, locked = false;
+let matched = 0, moves = 0, running = false;
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function buildGrid() {
+  grid.innerHTML = '';
+  const pairs = [...EMOJIS, ...EMOJIS];
+  shuffle(pairs);
+  for (let i = 0; i < 12; i++) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.dataset.emoji = pairs[i];
+    card.innerHTML = `
+      <div class="card-inner">
+        <div class="card-face card-back">?</div>
+        <div class="card-face card-front">${pairs[i]}</div>
+      </div>
+    `;
+    card.addEventListener('click', () => onTap(card));
+    grid.appendChild(card);
+  }
+}
+
+function onTap(card) {
+  if (!running || locked) return;
+  if (card.classList.contains('flipped') || card.classList.contains('matched')) return;
+  
+  card.classList.add('flipped');
+  
+  if (!firstCard) {
+    firstCard = card;
+    return;
+  }
+  
+  secondCard = card;
+  locked = true;
+  moves++;
+  movesEl.textContent = moves;
+  
+  if (firstCard.dataset.emoji === secondCard.dataset.emoji) {
+    // Match!
+    setTimeout(() => {
+      firstCard.classList.add('matched');
+      secondCard.classList.add('matched');
+      firstCard = null;
+      secondCard = null;
+      locked = false;
+      matched++;
+      scoreEl.textContent = matched;
+      if (matched === 6) {
+        running = false;
+        statusEl.textContent = '🎉 Готово! Ходов: ' + moves;
+        startBtn.textContent = 'Ещё раз';
+      }
+    }, 300);
+  } else {
+    // No match
+    setTimeout(() => {
+      firstCard.classList.remove('flipped');
+      secondCard.classList.remove('flipped');
+      firstCard = null;
+      secondCard = null;
+      locked = false;
+    }, 800);
+  }
+}
+
+function start() {
+  firstCard = null; secondCard = null; locked = false;
+  matched = 0; moves = 0; running = true;
+  scoreEl.textContent = '0';
+  movesEl.textContent = '0';
+  statusEl.textContent = 'Найди все пары!';
+  startBtn.textContent = 'Заново';
+  buildGrid();
+}
+
+startBtn.addEventListener('click', start);
+buildGrid();
+</script>
+</body>
+</html>
