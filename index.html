@@ -32,16 +32,14 @@ h1 { font-size:22px; margin:0 0 4px; color:var(--acc); }
   <h1>Games</h1>
   <p class="sub">Маленькие веб-игры. CSS+SVG, vanilla JS, локально.</p>
   <input type="text" class="search" id="search" placeholder="Поиск...">
-  <div class="count" id="count">  <a class="card" href="breakout/"><h3>Breakout</h3><p>Битва с кирпичами, paddle + ball</p></a>
-</div>
-  <div id="games">  <a class="card" href="breakout/"><h3>Breakout</h3><p>Битва с кирпичами, paddle + ball</p></a>
-</div>
-  <a class="card" href="breakout/"><h3>Breakout</h3><p>Битва с кирпичами, paddle + ball</p></a>
+  <div class="count" id="count"></div>
+  <div id="games"></div>
 </div>
 <button class="btt" onclick="window.scrollTo({top:0,behavior:'smooth'})">↑</button>
 <script>
 const games = [
   { name:"2048", href:"2048/", desc:"Игра", cat:"puzzles" },
+  { name:"🧱 Breakout", href:"breakout/", desc:"Игра", cat:"arcades" },
   { name:"🎯 Catch", href:"catch/", desc:"Игра", cat:"misc" },
   { name:"🎨 Color Match", href:"color-match/", desc:"Игра", cat:"misc" },
   { name:"🪙 Flip Coins", href:"flip/", desc:"Игра", cat:"misc" },
@@ -73,8 +71,7 @@ function render(filter) {
         
         const div = document.createElement('div');
         div.className = 'cat';
-        div.innerHTML = `<h2>${cats[cat]}</h2><div class="grid">  <a class="card" href="breakout/"><h3>Breakout</h3><p>Битва с кирпичами, paddle + ball</p></a>
-</div>`;
+        div.innerHTML = `<h2>${cats[cat]}</h2><div class="grid"></div>`;
         const grid = div.querySelector('.grid');
         
         items.forEach(g => {
