@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Magnetic Threads — магнитные нити</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0a0e1a;
+    color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  #hud {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 10;
+    font-size: 15px;
+    pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-item .val { color: #7ec8ff; font-weight: 600; }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #timer .val { color: #ffd27e; }
+  #lost .val { color: #ff7e7e; }
+  #canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(6,9,16,0.88);
+    z-index: 20;
+    text-align: center;
+    padding: 20px;
+    transition: opacity 0.25s;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay h1 {
+    font-size: 30px;
+    margin-bottom: 14px;
+    color: #a8c8ff;
+    letter-spacing: 1px;
+  }
+  #overlay .sub {
+    font-size: 15px;
+    color: #8a96b0;
+    max-width: 340px;
+    line-height: 1.55;
+    margin-bottom: 26px;
+  }
+  #overlay .stat {
+    font-size: 18px;
+    color: #ffd27e;
+    margin-bottom: 20px;
+  }
+  #btn {
+    font-size: 18px;
+    padding: 14px 44px;
+    background: linear-gradient(135deg, #2a4a8a, #1a3a6a);
+    color: #e0e6f0;
+    border: 1px solid #4a6aaa;
+    border-radius: 12px;
+    cursor: pointer;
+    letter-spacing: 1px;
+  }
+  #btn:active { transform: scale(0.97); }
+  #legend {
+    position: absolute;
+    bottom: 10px; left: 0; right: 0;
+    text-align: center;
+    font-size: 12px;
+    color: #5a6880;
+    z-index: 5;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="hud-item" id="level">Уровень <span class="val">1</span></div>
+    <div class="hud-item" id="score">Score <span class="val">0</span></div>
+    <div class="hud-item" id="timer">⏱ <span class="val">90</span></div>
+    <div class="hud-item" id="lost">✖ <span class="val">0</span>/3</div>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="legend">удерживай — магнит притягивает · выстрой цепочку +/−/+/−</div>
+  <div id="overlay">
+    <h1>Магнитные нити</h1>
+    <p class="sub">Удерживай палец — магнит притягивает частицы.<br>
+    Частицы живут своей жизнью: +/− притягиваются, ++/−− отталкиваются.<br>
+    Выстрой <b>все</b> частицы в одну цепочку (соседи близко, нити прямые).</p>
+    <div class="stat" id="ovStat"></div>
+    <button id="btn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function() {
+  'use strict';
+  const cv = document.getElementById('canvas');
+  const ctx = cv.getContext('2d');
+  const ov = document.getElementById('overlay');
+  const ovStat = document.getElementById('ovStat');
+  const btn = document.getElementById('btn');
+  const hudLevel = document.querySelector('#level .val');
+  const hudScore = document.querySelector('#score .val');
+  const hudTimer = document.querySelector('#timer .val');
+  const hudLost = document.querySelector('#lost .val');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * DPR; cv.height = H * DPR;
+    cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ===== Audio =====
+  let AC = null;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){} }
+    if (AC && AC.state === 'suspended') AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, gain, slideTo) {
+    const ac = audio(); if (!ac) return;
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, ac.currentTime);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+    g.gain.setValueAtTime(gain || 0.2, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur + 0.02);
+  }
+  function arp(freqs, gap) {
+    freqs.forEach((f, i) => setTimeout(() => tone(f, 0.15, 'sine', 0.25), i * (gap || 90)));
+  }
+  let humOsc = null, humGain = null;
+  function humStart() {
+    const ac = audio(); if (!ac || humOsc) return;
+    humOsc = ac.createOscillator(); humGain = ac.createGain();
+    humOsc.type = 'sawtooth'; humOsc.frequency.value = 60;
+    humGain.gain.value = 0;
+    humOsc.connect(humGain); humGain.connect(ac.destination);
+    humOsc.start();
+  }
+  function humSet(str) {
+    if (humGain) humGain.gain.value = str ? 0.05 : 0;
+  }
+  function humStop() {
+    if (humOsc) { try { humOsc.stop(); } catch(e){} humOsc = null; humGain = null; }
+  }
+
+  // ===== State =====
+  const G = {
+    running: false,
+    level: 1,
+    score: 0,
+    best: 0,
+    timeLeft: 90,
+    lost: 0,
+    parts: [],
+    magnet: null,   // {x, y, on}
+    chainTicks: 0,
+    levelTime: 0,
+    lastTime: 0,
+    shake: 0,
+    flash: 0,
+  };
+
+  function levelCfg(lv) {
+    if (lv <= 3) return { n: 5, noise: 0, timer: 90, neutral: 0 };
+    if (lv <= 6) return { n: 7, noise: 0.5, timer: 75, neutral: 0 };
+    return { n: 8, noise: 1.2, timer: 60, neutral: 2 };
+  }
+
+  function spawnLevel() {
+    const cfg = levelCfg(G.level);
+    G.parts = [];
+    G.timeLeft = cfg.timer;
+    G.lost = 0;
+    G.chainTicks = 0;
+    G.levelTime = 0;
+    const margin = 90;
+    for (let i = 0; i < cfg.n + cfg.neutral; i++) {
+      let q;
+      if (i < cfg.neutral) q = 0;
+      else q = (Math.random() < 0.5) ? 1 : -1;
+      G.parts.push({
+        x: margin + Math.random() * (W - margin * 2),
+        y: margin + Math.random() * (H - margin * 2),
+        vx: (Math.random() - 0.5) * 40,
+        vy: (Math.random() - 0.5) * 40,
+        q: q,
+        r: 13,
+        dead: false,
+        trail: [],
+      });
+    }
+    // avoid initial overlap
+    for (let pass = 0; pass < 40; pass++) {
+      for (let i = 0; i < G.parts.length; i++) {
+        for (let j = i + 1; j < G.parts.length; j++) {
+          const a = G.parts[i], b = G.parts[j];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < 50 * 50 && d2 > 0.01) {
+            const d = Math.sqrt(d2);
+            const push = (50 - d) / 2;
+            a.x -= dx / d * push; a.y -= dy / d * push;
+            b.x += dx / d * push; b.y += dy / d * push;
+          }
+        }
+      }
+    }
+    hudLevel.textContent = G.level;
+    hudLost.textContent = '0';
+    hudTimer.textContent = Math.ceil(G.timeLeft);
+  }
+
+  // ===== Physics =====
+  const K_COULOMB = 9000;   // q1*q2/d^2 * k
+  const K_MAGNET = 52000;   // 1/d * k
+  const DRAG = 0.35;        // per second
+  const NEAR = 46;          // chain neighbor threshold px
+  const ANGLE_TOL = 15 * Math.PI / 180;
+
+  function step(dt) {
+    const cfg = levelCfg(G.level);
+    G.levelTime += dt;
+    G.timeLeft -= dt;
+    hudTimer.textContent = Math.max(0, Math.ceil(G.timeLeft));
+
+    const parts = G.parts;
+    const n = parts.length;
+
+    // forces
+    for (let i = 0; i < n; i++) {
+      const p = parts[i];
+      if (p.dead) continue;
+      let fx = 0, fy = 0;
+
+      // Coulomb
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        const o = parts[j];
+        if (o.dead || p.q === 0 || o.q === 0) continue;
+        let dx = o.x - p.x, dy = o.y - p.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = (Math.random()-0.5); dy = (Math.random()-0.5); d2 = 1; }
+        const d = Math.sqrt(d2);
+        const f = K_COULOMB * p.q * o.q / d2;
+        fx += f * dx / d;
+        fy += f * dy / d;
+      }
+
+      // magnet
+      if (G.magnet && G.magnet.on) {
+        const dx = G.magnet.x - p.x, dy = G.magnet.y - p.y;
+        const d = Math.max(20, Math.sqrt(dx * dx + dy * dy));
+        const f = K_MAGNET / d;
+        fx += f * dx / d;
+        fy += f * dy / d;
+      }
+
+      // noise (random impulses)
+      if (cfg.noise > 0) {
+        fx += (Math.random() - 0.5) * cfg.noise * 300;
+        fy += (Math.random() - 0.5) * cfg.noise * 300;
+      }
+
+      // soft walls (push back near edges)
+      const wall = 30;
+      if (p.x < wall) fx += (wall - p.x) * 12;
+      if (p.x > W - wall) fx -= (p.x - (W - wall)) * 12;
+      if (p.y < wall) fy += (wall - p.y) * 12;
+      if (p.y > H - wall) fy -= (p.y - (H - wall)) * 12;
+
+      p.fx = fx; p.fy = fy;
+    }
+
+    // integrate
+    for (let i = 0; i < n; i++) {
+      const p = parts[i];
+      if (p.dead) continue;
+      p.vx += p.fx * dt;
+      p.vy += p.fy * dt;
+      const damp = Math.max(0, 1 - DRAG * dt);
+      p.vx *= damp; p.vy *= damp;
+      const sp = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+      if (sp > 500) { p.vx *= 500 / sp; p.vy *= 500 / sp; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      p.trail.push({ x: p.x, y: p.y });
+      if (p.trail.length > 14) p.trail.shift();
+
+      // out of bounds
+      if (p.x < -40 || p.x > W + 40 || p.y < -40 || p.y > H + 40) {
+        p.dead = true;
+        G.lost++;
+        hudLost.textContent = String(G.lost);
+        tone(100, 0.25, 'sine', 0.3, 50);
+        G.shake = 8;
+        if (G.lost >= 3) { gameOver(false); return; }
+      }
+    }
+
+    // chain check
+    checkChain();
+
+    if (G.timeLeft <= 0) gameOver(false);
+  }
+
+  function findChainOrder(parts) {
+    // neutral particles excluded; need all charged particles in one chain
+    const charged = parts.filter(p => !p.dead && p.q !== 0);
+    const total = charged.length;
+    if (total < 2) return null;
+
+    // start from any, nearest-neighbor with constraints
+    const used = new Set();
+    let best = null;
+    for (let s = 0; s < total; s++) {
+      const order = [s];
+      used.clear(); used.add(s);
+      for (let k = 1; k < total; k++) {
+        const cur = charged[order[order.length - 1]];
+        let bi = -1, bd = Infinity;
+        for (let j = 0; j < total; j++) {
+          if (used.has(j)) continue;
+          const dx = charged[j].x - cur.x, dy = charged[j].y - cur.y;
+          const d = Math.sqrt(dx * dx + dy * dy);
+          if (d < bd) { bd = d; bi = j; }
+        }
+        if (bi < 0 || bd > NEAR) break;
+        // angle constraint: turn angle between (prev - cur) and (next - cur)
+        if (k >= 2) {
+          const prev = charged[order[order.length - 2]];
+          const v1x = prev.x - cur.x, v1y = prev.y - cur.y;
+          const v2x = charged[bi].x - cur.x, v2y = charged[bi].y - cur.y;
+          const l1 = Math.sqrt(v1x*v1x + v1y*v1y), l2 = Math.sqrt(v2x*v2x + v2y*v2y);
+          if (l1 > 0.01 && l2 > 0.01) {
+            const cos = (v1x*v2x + v1y*v2y) / (l1 * l2);
+            const ang = Math.acos(Math.max(-1, Math.min(1, cos)));
+            if (ang > Math.PI - ANGLE_TOL && ang < Math.PI + ANGLE_TOL) break; // bend too sharp
+          }
+        }
+        order.push(bi);
+        used.add(bi);
+      }
+      if (order.length === total) {
+        if (!best || order.length > best.length) best = order;
+        break;
+      }
+    }
+    if (!best || best.length < total) return null;
+    return charged.map(p => p);
+  }
+
+  function checkChain() {
+    const charged = G.parts.filter(p => !p.dead && p.q !== 0);
+    if (charged.length < 2) return;
+    const order = findChainOrder(G.parts);
+    if (order) {
+      G.chainTicks++;
+      if (G.chainTicks === 1) tone(500, 0.08, 'sine', 0.25);
+      if (G.chainTicks >= 20) {
+        // win the level
+        const speedBonus = Math.max(0, Math.floor((levelCfg(G.level).timer - G.levelTime) * 2));
+        const pts = charged.length * 50 + speedBonus;
+        G.score += pts;
+        hudScore.textContent = G.score;
+        if (G.score > G.best) { G.best = G.score; try { localStorage.setItem('magthread-best', G.best); } catch(e){} }
+        G.flash = 1;
+        arp([400, 500, 650, 800], 90);
+        G.level++;
+        spawnLevel();
+      }
+    } else {
+      G.chainTicks = Math.max(0, G.chainTicks - 2);
+    }
+  }
+
+  function gameOver(won) {
+    G.running = false;
+    humStop();
+    if (!won) {
+      tone(80, 0.5, 'sine', 0.3, 40);
+      ovStat.innerHTML = 'Сборка не удалась<br><span style="font-size:14px;color:#8a96b0">Score: ' + G.score + ' · Рекорд: ' + G.best + '</span>';
+      btn.textContent = 'Ещё раз';
+    }
+    ov.classList.remove('hidden');
+  }
+
+  function startGame() {
+    audio();
+    G.level = 1;
+    G.score = 0;
+    hudScore.textContent = '0';
+    spawnLevel();
+    G.running = true;
+    ov.classList.add('hidden');
+    humStart();
+  }
+
+  // ===== Draw =====
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    if (G.shake > 0) {
+      ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+      G.shake *= 0.85;
+      if (G.shake < 0.3) G.shake = 0;
+    }
+
+    // subtle grid
+    ctx.strokeStyle = 'rgba(80,100,160,0.06)';
+    ctx.lineWidth = 1;
+    const gs = 60;
+    for (let x = gs; x < W; x += gs) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+    for (let y = gs; y < H; y += gs) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+    // magnet field
+    if (G.magnet && G.magnet.on) {
+      const m = G.magnet;
+      const grad = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, 130);
+      grad.addColorStop(0, 'rgba(140,180,255,0.25)');
+      grad.addColorStop(1, 'rgba(140,180,255,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(m.x, m.y, 130, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(180,210,255,0.7)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(m.x, m.y, 16 + Math.sin(G.levelTime * 8) * 2, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // chain links (draw for the current best chain attempt)
+    const charged = G.parts.filter(p => !p.dead && p.q !== 0);
+    if (charged.length >= 2) {
+      // nearest-neighbor chain for visualization
+      const vis = buildVisChain(charged);
+      if (vis) {
+        ctx.lineWidth = 3;
+        for (let i = 0; i < vis.length - 1; i++) {
+          const a = vis[i], b = vis[i + 1];
+          const d = Math.hypot(b.x - a.x, b.y - a.y);
+          const ok = d < NEAR;
+          ctx.strokeStyle = ok ? 'rgba(120,255,190,0.8)' : 'rgba(120,180,255,0.25)';
+          ctx.setLineDash(ok ? [] : [6, 6]);
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+    }
+
+    // particles
+    for (const p of G.parts) {
+      if (p.dead) continue;
+      // trail
+      if (p.trail.length > 1) {
+        ctx.strokeStyle = p.q > 0 ? 'rgba(255,110,110,0.25)' : (p.q < 0 ? 'rgba(110,170,255,0.25)' : 'rgba(200,200,220,0.15)');
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(p.trail[0].x, p.trail[0].y);
+        for (let i = 1; i < p.trail.length; i++) ctx.lineTo(p.trail[i].x, p.trail[i].y);
+        ctx.stroke();
+      }
+      const col = p.q > 0 ? '#ff6e6e' : (p.q < 0 ? '#6eaafe' : '#aab0c0');
+      const glow = p.q > 0 ? 'rgba(255,110,110,0.35)' : (p.q < 0 ? 'rgba(110,170,255,0.35)' : 'rgba(170,175,190,0.2)');
+      const g = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r * 2.2);
+      g.addColorStop(0, glow); g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 2.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      // charge sign
+      ctx.strokeStyle = 'rgba(10,14,26,0.9)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(p.x - 6, p.y); ctx.lineTo(p.x + 6, p.y);
+      if (p.q > 0) { ctx.moveTo(p.x, p.y - 6); ctx.lineTo(p.x, p.y + 6); }
+      ctx.stroke();
+    }
+
+    // win flash
+    if (G.flash > 0) {
+      ctx.fillStyle = 'rgba(140,255,200,' + (G.flash * 0.25) + ')';
+      ctx.fillRect(0, 0, W, H);
+      G.flash -= 0.03;
+    }
+    ctx.restore();
+  }
+
+  function buildVisChain(charged) {
+    const used = new Set();
+    const order = [0]; used.add(0);
+    for (let k = 1; k < charged.length; k++) {
+      const cur = charged[order[order.length - 1]];
+      let bi = -1, bd = Infinity;
+      for (let j = 0; j < charged.length; j++) {
+        if (used.has(j)) continue;
+        const d = Math.hypot(charged[j].x - cur.x, charged[j].y - cur.y);
+        if (d < bd) { bd = d; bi = j; }
+      }
+      if (bi < 0) break;
+      order.push(bi); used.add(bi);
+    }
+    return order.map(i => charged[i]);
+  }
+
+  // ===== Input =====
+  function ptPos(e) {
+    const t = e.touches ? e.touches[0] : e;
+    return { x: t.clientX, y: t.clientY };
+  }
+  function onDown(e) {
+    e.preventDefault();
+    if (!G.running) return;
+    const p = ptPos(e);
+    G.magnet = { x: p.x, y: p.y, on: true };
+    humStart();
+  }
+  function onMove(e) {
+    e.preventDefault();
+    if (!G.running || !G.magnet || !G.magnet.on) return;
+    const p = ptPos(e);
+    G.magnet.x = p.x; G.magnet.y = p.y;
+  }
+  function onUp(e) {
+    e.preventDefault();
+    if (G.magnet) G.magnet.on = false;
+  }
+  cv.addEventListener('pointerdown', onDown);
+  cv.addEventListener('pointermove', onMove);
+  cv.addEventListener('pointerup', onUp);
+  cv.addEventListener('pointercancel', onUp);
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+
+  btn.addEventListener('click', startGame);
+
+  // ===== Loop =====
+  function loop(now) {
+    if (G.running) {
+      let dt = (now - G.lastTime) / 1000;
+      G.lastTime = now;
+      if (dt > 0.05) dt = 0.05;
+      step(dt);
+      // magnet hum strength by distance to nearest
+      if (G.magnet && G.magnet.on) {
+        let bd = Infinity;
+        for (const p of G.parts) {
+          if (p.dead) continue;
+          const d = Math.hypot(p.x - G.magnet.x, p.y - G.magnet.y);
+          if (d < bd) bd = d;
+        }
+        humSet(bd < 400);
+      } else humSet(false);
+    } else {
+      G.lastTime = now;
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  try { G.best = parseInt(localStorage.getItem('magthread-best') || '0', 10) || 0; } catch(e){}
+  ovStat.innerHTML = 'Собери цепочку +/−/+/−<br><span style="font-size:14px;color:#8a96b0">Рекорд: ' + G.best + '</span>';
+})();
+</script>
+</body>
+</html>
