@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🌊 Spectrum — спектр</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; background:#0a0e17; color:#c8d4e8; font-family:system-ui,sans-serif; overflow:hidden; }
+  body { display:flex; flex-direction:column; align-items:center; touch-action:none; user-select:none; -webkit-user-select:none; }
+  #hud { display:flex; gap:16px; padding:10px 16px; font-size:15px; letter-spacing:.5px; color:#7a8ba8; }
+  #hud b { color:#e8f0ff; font-weight:600; }
+  #wrap { flex:1; width:100%; max-width:720px; position:relative; }
+  canvas { display:block; width:100%; height:100%; }
+  #ov { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+        background:rgba(8,12,22,.88); backdrop-filter:blur(6px); z-index:10; text-align:center; padding:24px; }
+  #ov h1 { font-size:28px; font-weight:700; color:#e8f0ff; margin-bottom:10px; letter-spacing:1px; }
+  #ov p { font-size:14px; color:#7a8ba8; max-width:340px; line-height:1.5; margin-bottom:6px; }
+  #ov .big { font-size:22px; color:#5ecf9a; margin:14px 0; font-weight:600; }
+  #ov button { margin-top:18px; padding:12px 32px; font-size:16px; font-weight:600; color:#0a0e17;
+               background:linear-gradient(135deg,#5ecf9a,#3aa8ff); border:none; border-radius:24px; cursor:pointer; }
+  #ov button:active { transform:scale(.96); }
+  .nav { position:fixed; top:8px; left:10px; font-size:13px; color:#4a5a78; text-decoration:none; z-index:5; }
+  .nav:active { color:#7a8ba8; }
+</style>
+</head>
+<body>
+<a class="nav" href="../">← games</a>
+<div id="hud">
+  <span>ур. <b id="h-lvl">1</b></span>
+  <span>счёт <b id="h-score">0</b></span>
+  <span>раунд <b id="h-round">1</b>/5</span>
+  <span>пары <b id="h-pairs">0/1</b></span>
+</div>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="ov">
+    <h1>Спектр</h1>
+    <p>На поле — живые волны. Найди <b style="color:#e8f0ff">пары с одинаковой формой</b> (та же частота и фаза, амплитуда может отличаться).</p>
+    <p>Тап по волне = выделить. Два тапа по паре = пара найдена. Ошибка — штраф.</p>
+    <div class="big" id="ov-big"></div>
+    <button id="ov-btn">Играть</button>
+  </div>
+</div>
+<script>
+(function(){
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const wrap = document.getElementById('wrap');
+  const ov = document.getElementById('ov');
+  const ovBtn = document.getElementById('ov-btn');
+  const ovBig = document.getElementById('ov-big');
+
+  let W=0, H=0, DPR=1;
+  function resize(){
+    DPR = Math.min(2, window.devicePixelRatio||1);
+    W = wrap.clientWidth; H = wrap.clientHeight;
+    cv.width = W*DPR; cv.height = H*DPR;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  window.addEventListener('resize', resize);
+
+  // Audio
+  let AC = null;
+  function audio(){ if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)(); if(AC.state==='suspended') AC.resume(); return AC; }
+  function beep(freq, dur, type, gain, slideTo){
+    const a = audio();
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type||'sine'; o.frequency.value = freq;
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime+dur);
+    g.gain.value = gain||0.2;
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime+dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(); o.stop(a.currentTime+dur);
+  }
+  function arp(freqs, dur, gap){
+    freqs.forEach((f,i)=> setTimeout(()=>beep(f, dur, 'sine', 0.22), i*gap));
+  }
+
+  // State
+  let waves = [];       // {f, phi, A, y, found, selected}
+  let pairs = [];       // indices into waves that form pairs
+  let selected = null;  // index of currently selected wave
+  let foundCount = 0, totalPairs = 1;
+  let level = 1, score = 0, round = 1;
+  let state = 'menu';   // menu, play, roundwin, gameover
+  let t0 = 0;           // round start time
+  let errors = 0;
+
+  function rnd(a,b){ return a + Math.random()*(b-a); }
+
+  function levelParams(){
+    const n = level <= 3 ? 12 : level <= 6 ? 16 : 20;
+    const p = level <= 3 ? 1 : level <= 6 ? 2 : 3;
+    const fBase = 0.8 + level*0.15;
+    const fSpread = level <= 3 ? 0.5 : level <= 6 ? 0.2 : 0.08;
+    const phiSpread = level <= 3 ? Math.PI : level <= 6 ? 1.2 : 0.4;
+    return {n, p, fBase, fSpread, phiSpread};
+  }
+
+  function setupRound(){
+    const L = levelParams();
+    waves = []; pairs = [];
+    // Create pair waves first
+    for(let i=0; i<L.p; i++){
+      const f = L.fBase + rnd(-L.fSpread, L.fSpread);
+      const phi = rnd(0, Math.PI*2);
+      waves.push({f, phi, A:rnd(0.3,0.7), found:false, selected:false, isPair:true});
+      waves.push({f, phi, A:rnd(0.3,0.7), found:false, selected:false, isPair:true, pairWith:waves.length-1});
+    }
+    // Fill remaining with unique (f,phi)
+    const used = new Set();
+    while(waves.length < L.n){
+      let f, phi, ok = false, tries = 0;
+      while(!ok && tries < 50){
+        f = L.fBase + rnd(-L.fSpread*1.5, L.fSpread*1.5);
+        phi = rnd(0, Math.PI*2);
+        ok = true;
+        for(let j=0; j<waves.length; j++){
+          if(Math.abs(waves[j].f - f) < L.fSpread*0.3 && Math.abs(waves[j].phi - phi) < L.phiSpread*0.3){
+            ok = false; break;
+          }
+        }
+        tries++;
+      }
+      waves.push({f, phi, A:rnd(0.3,0.7), found:false, selected:false, isPair:false});
+    }
+    // Shuffle
+    for(let i=waves.length-1; i>0; i--){
+      const j = Math.floor(Math.random()*(i+1));
+      [waves[i], waves[j]] = [waves[j], waves[i]];
+    }
+    // Re-map pairWith after shuffle
+    pairs = [];
+    for(let i=0; i<waves.length; i++){
+      if(waves[i].isPair && !waves[i].found){
+        // find partner
+        for(let j=i+1; j<waves.length; j++){
+          if(waves[j].isPair && !waves[j].found && Math.abs(waves[i].f-waves[j].f)<0.001 && Math.abs(waves[i].phi-waves[j].phi)<0.001){
+            pairs.push([i,j]);
+            break;
+          }
+        }
+      }
+    }
+    totalPairs = pairs.length;
+    foundCount = 0;
+    selected = null;
+    errors = 0;
+    t0 = performance.now();
+    state = 'play';
+    updateHud();
+  }
+
+  function updateHud(){
+    document.getElementById('h-lvl').textContent = level;
+    document.getElementById('h-score').textContent = score;
+    document.getElementById('h-round').textContent = round;
+    document.getElementById('h-pairs').textContent = foundCount + '/' + totalPairs;
+  }
+
+  function showOverlay(title, sub, big, btn, cb){
+    ov.style.display = 'flex';
+    ov.querySelector('h1').textContent = title;
+    const ps = ov.querySelectorAll('p');
+    ps[0].innerHTML = sub;
+    ovBig.textContent = big || '';
+    ovBtn.textContent = btn;
+    ovBtn.onclick = cb;
+  }
+
+  function hideOverlay(){ ov.style.display = 'none'; }
+
+  function waveY(i){
+    const pad = 20;
+    const h = (H - pad*2) / waves.length;
+    return pad + h*i + h/2;
+  }
+
+  function waveColor(w, i){
+    if(w.found) return '#2a4a3a';
+    if(w.selected) return '#5ecf9a';
+    // hue by frequency
+    const hue = 200 + (w.f - 0.5)*80;
+    return 'hsl(' + hue + ', 60%, ' + (50 + w.A*20) + '%)';
+  }
+
+  function draw(t){
+    ctx.clearRect(0,0,W,H);
+    const time = t/1000;
+    for(let i=0; i<waves.length; i++){
+      const w = waves[i];
+      const y = waveY(i);
+      const col = waveColor(w, i);
+      // Draw wave
+      ctx.beginPath();
+      const amp = w.A * (H / waves.length) * 0.4;
+      const fpx = w.f * 2 * Math.PI / 120; // spatial frequency
+      for(let x=0; x<=W; x+=2){
+        const yy = y + Math.sin(x*fpx + w.phi + time*w.f*2*Math.PI) * amp;
+        if(x===0) ctx.moveTo(x,yy); else ctx.lineTo(x,yy);
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = w.selected ? 3 : 2;
+      ctx.globalAlpha = w.found ? 0.3 : 1;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      // Selection marker
+      if(w.selected){
+        ctx.fillStyle = 'rgba(94,207,154,0.15)';
+        ctx.fillRect(0, y-8, W, 16);
+      }
+    }
+  }
+
+  let raf;
+  function loop(t){
+    if(state === 'play') draw(t);
+    raf = requestAnimationFrame(loop);
+  }
+
+  function tap(x, y){
+    if(state !== 'play') return;
+    audio();
+    // Find which wave was tapped
+    let hit = -1;
+    for(let i=0; i<waves.length; i++){
+      const wy = waveY(i);
+      if(Math.abs(y - wy) < (H/waves.length)/2){
+        hit = i; break;
+      }
+    }
+    if(hit < 0 || waves[hit].found) return;
+
+    if(selected === null){
+      // Select this wave
+      selected = hit;
+      waves[hit].selected = true;
+      beep(500, 0.04, 'sine', 0.15);
+    } else if(selected === hit){
+      // Deselect
+      waves[hit].selected = false;
+      selected = null;
+      beep(400, 0.03, 'sine', 0.1);
+    } else {
+      // Check if pair
+      const a = selected, b = hit;
+      const isPair = pairs.some(p => (p[0]===a && p[1]===b) || (p[0]===b && p[1]===a));
+      if(isPair){
+        waves[a].found = true; waves[a].selected = false;
+        waves[b].found = true; waves[b].selected = false;
+        selected = null;
+        foundCount++;
+        const elapsed = (performance.now() - t0)/1000;
+        const speedBonus = Math.max(0, Math.floor(100 - elapsed*2));
+        score += 50 + speedBonus;
+        arp([400,600,800], 0.08, 60);
+        updateHud();
+        if(foundCount >= totalPairs){
+          // Round complete
+          state = 'roundwin';
+          const roundBonus = level * 20;
+          score += roundBonus;
+          if(errors === 0) score += 30; // no-error bonus
+          updateHud();
+          if(round >= 5){
+            state = 'gameover';
+            showOverlay('Конец', '5 раундов завершено', 'Счёт: ' + score, 'Заново', () => {
+              score = 0; level = 1; round = 1;
+              setupRound(); hideOverlay();
+            });
+          } else {
+            round++;
+            level++;
+            showOverlay('Раунд пройден', 'Пар: ' + foundCount + ', ошибок: ' + errors, 'Счёт: ' + score, 'Дальше (ур. ' + level + ')', () => {
+              setupRound(); hideOverlay();
+            });
+          }
+        }
+      } else {
+        // Error
+        waves[a].selected = false;
+        waves[hit].selected = false;
+        selected = null;
+        errors++;
+        score = Math.max(0, score - 20);
+        beep(200, 0.1, 'sawtooth', 0.2, 210);
+        updateHud();
+        if(errors >= 3){
+          state = 'gameover';
+          showOverlay('Проигрыш', '3 ошибки — слишком много', 'Счёт: ' + score, 'Заново', () => {
+            score = 0; level = 1; round = 1;
+            setupRound(); hideOverlay();
+          });
+        }
+      }
+    }
+  }
+
+  cv.addEventListener('pointerdown', (e) => {
+    const rect = cv.getBoundingClientRect();
+    tap(e.clientX - rect.left, e.clientY - rect.top);
+  });
+
+  ovBtn.addEventListener('click', () => {
+    audio();
+    hideOverlay();
+    setupRound();
+  });
+
+  resize();
+  raf = requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
