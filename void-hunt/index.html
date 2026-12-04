@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Пустота — void-hunt</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0a12; color: #e0e0e8; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; touch-action: none; -webkit-user-select: none; user-select: none; }
+#wrap { position: relative; width: 100%; height: 100%; }
+canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: absolute; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 14px; pointer-events: none;
+  font-size: 15px; font-weight: 600; letter-spacing: .5px;
+}
+#hud .box { background: rgba(20,20,35,.7); border: 1px solid rgba(120,120,180,.25); border-radius: 8px; padding: 6px 12px; }
+#score { color: #7fd4ff; }
+#timer { color: #ffd47f; }
+#level { color: #b89fff; }
+#combo { position: absolute; top: 54px; left: 14px; font-size: 13px; color: #7f7; pointer-events: none; opacity: 0; transition: opacity .3s; }
+#feedback {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  font-size: 22px; font-weight: 700; pointer-events: none; opacity: 0;
+  text-shadow: 0 0 12px rgba(0,0,0,.8);
+}
+#overlay {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 18px;
+  background: rgba(6,6,14,.88); backdrop-filter: blur(3px);
+}
+#overlay h1 { font-size: 34px; font-weight: 800; color: #9fb8ff; letter-spacing: 2px; }
+#overlay p { font-size: 14px; color: #8890a8; max-width: 320px; text-align: center; line-height: 1.5; }
+#overlay .final { font-size: 20px; color: #ffd47f; }
+#startBtn {
+  padding: 12px 34px; font-size: 17px; font-weight: 700;
+  background: #3a4a8a; color: #fff; border: none; border-radius: 10px;
+  cursor: pointer; transition: background .15s;
+}
+#startBtn:active { background: #4a5aaa; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="hud">
+    <div class="box" id="score">0</div>
+    <div class="box" id="level">ур. 1</div>
+    <div class="box" id="timer">60</div>
+  </div>
+  <div id="combo"></div>
+  <div id="feedback"></div>
+  <div id="overlay">
+    <h1>ПУСТОТА</h1>
+    <p>Частицы дрейфуют. Тапай в самое пустое место — туда, где дальше всего от любой частицы. Чем дальше — тем больше очков. Тап в плотную зону — штраф.</p>
+    <div class="final" id="finalScore"></div>
+    <button id="startBtn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
