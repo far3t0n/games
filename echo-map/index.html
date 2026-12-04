@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>📡 Эхо-карта — echo-map</title>
+<style>
+:root { --bg:#060810; --panel:#0d1020; --accent:#5eead4; --accent2:#f472b6; --warn:#facc15; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(6,8,16,.92), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#time { color:var(--warn); }
+#hint { position:fixed; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--dim); z-index:5; pointer-events:none; }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(6,8,16,.92); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:28px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:380px; line-height:1.55; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#060810; border:none; padding:12px 36px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:20px; color:var(--warn); margin-bottom:10px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span id="time">120</span>
+  <span>шаги <b id="steps">0</b></span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<div id="hint">свайп — шаг в сторону · эхо показывает стены рядом</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>📡 Эхо-карта</h1>
+  <div id="final"></div>
+  <p>Ты — точка в тёмном лабиринте. Стены невидимы: на каждом шаге <b>эхо</b> рисует дуги-отражения от ближайших стен. Собирай внутреннюю карту из фрагментов и найди дверь — она отвечает двойным тоном.</p>
+  <button id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const hud = { lvl: byId('lvl'), time: byId('time'), steps: byId('steps'), score: byId('score') };
+const overlay = byId('overlay'), finalEl = byId('final'), startBtn = byId('start');
+function byId(id){ return document.getElementById(id); }
+
+let W=0, H=0, DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- audio ----------
+let AC=null;
+function audio(){ if(!AC){ AC = new (window.AudioContext||window.webkitAudioContext)(); } if(AC.state==='suspended') AC.resume(); return AC; }
+function tone(freq, dur, type='sine', gain=0.15, slideTo=null){
+  if(!AC) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = freq;
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, AC.currentTime+dur);
+  g.gain.setValueAtTime(gain, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(); o.stop(AC.currentTime+dur);
+}
+function arpeggio(freqs, step=0.09){ freqs.forEach((f,i)=> setTimeout(()=>tone(f,0.18,'triangle',0.18), i*step*1000)); }
+
+// ---------- maze generation (recursive backtracker) ----------
+// walls stored per cell: each cell has {N,E,S,W} booleans (true = wall present)
+let grid=[], cols=0, rows=0, player={x:0,y:0}, door={x:0,y:0};
+let state='menu', score=0, level=1, timeLeft=120, lastTickSec=0, steps=0, lastTs=0;
+
+const LEVELS = [
+  { n:15, range:3, noise:0.00, time:120 },
+  { n:15, range:3, noise:0.00, time:110 },
+  { n:19, range:2, noise:0.00, time:100 },
+  { n:19, range:2, noise:0.05, time:95  },
+  { n:21, range:2, noise:0.10, time:90  },
+  { n:21, range:2, noise:0.15, time:85  },
+  { n:25, range:1, noise:0.20, time:75  },
+  { n:25, range:1, noise:0.25, time:70  },
+];
+function lvlCfg(l){ return LEVELS[Math.min(l-1, LEVELS.length-1)]; }
+
+function genMaze(n){
+  cols = n; rows = n;
+  grid = [];
+  for(let y=0;y<n;y++){
+    const row=[];
+    for(let x=0;x<n;x++) row.push({N:true,E:true,S:true,W:true});
+    grid.push(row);
+  }
+  // recursive backtracker (iterative with stack to avoid recursion depth issues)
+  const stack=[[0,0]];
+  const visited=new Set(['0,0']);
+  grid[0][0].N=grid[0][0].E=grid[0][0].S=grid[0][0].W=true;
+  const dirs=[[0,-1,'N','S'],[1,0,'E','W'],[0,1,'S','N'],[-1,0,'W','E']];
+  while(stack.length){
+    const [cx,cy]=stack[stack.length-1];
+    const neighbors=[];
+    for(const [dx,dy,w,wo] of dirs){
+      const nx=cx+dx, ny=cy+dy;
+      if(nx>=0&&nx<n&&ny>=0&&ny<n&&!visited.has(nx+','+ny)) neighbors.push([nx,ny,w,wo]);
+    }
+    if(neighbors.length===0){ stack.pop(); continue; }
+    const [nx,ny,w,wo]=neighbors[Math.floor(Math.random()*neighbors.length)];
+    grid[cy][cx][w]=false;
+    grid[ny][nx][wo]=false;
+    visited.add(nx+','+ny);
+    stack.push([nx,ny]);
+  }
+  return grid;
+}
+
+function newLevel(l){
+  const cfg = lvlCfg(l);
+  genMaze(cfg.n);
+  // player start: random cell in top-left quadrant; door: random cell in bottom-right quadrant
+  const q = Math.floor(cfg.n/4);
+  const sx = Math.floor(Math.random()*q), sy = Math.floor(Math.random()*q);
+  const dx = cfg.n-1-Math.floor(Math.random()*q), dy = cfg.n-1-Math.floor(Math.random()*q);
+  player = {x:sx, y:sy};
+  door = {x:dx, y:dy};
+  timeLeft = cfg.time;
+  lastTickSec = timeLeft;
+  steps = 0;
+  echoes = [];
+  state='play';
+  updateHud();
+}
+
+function updateHud(){
+  hud.lvl.textContent = level;
+  hud.time.textContent = Math.ceil(timeLeft);
+  hud.steps.textContent = steps;
+  hud.score.textContent = score;
+}
+
+// ---------- echo system ----------
+// each echo: {x,y, walls:[{dir,dist,angle}], t, maxT, isDoor}
+let echoes=[];
+function spawnEcho(){
+  const cfg = lvlCfg(level);
+  const R = cfg.range;
+  const px = player.x, py = player.y;
+  const walls = [];
+  let doorEcho = false;
+  for(let dy=-R; dy<=R; dy++){
+    for(let dx=-R; dx<=R; dx++){
+      const nx=px+dx, ny=py+dy;
+      if(nx<0||nx>=cols||ny<0||ny>=rows) continue;
+      const dist = Math.max(Math.abs(dx),Math.abs(dy)); // chebyshev
+      if(dist===0) continue;
+      if(dist>R) continue;
+      const cell = grid[ny][nx];
+      // check which walls of this cell face toward the player
+      // N wall of cell (nx,ny) separates (nx,ny) from (nx,ny-1)
+      // If player is north of cell (dy<0), the cell's N wall is between them
+      let facingWall = false;
+      let wallAngle = 0;
+      if(dy<0 && cell.N) { facingWall=true; wallAngle=0; }        // wall is horizontal (top)
+      else if(dy>0 && cell.S) { facingWall=true; wallAngle=0; }   // wall is horizontal (bottom)
+      else if(dx<0 && cell.W) { facingWall=true; wallAngle=Math.PI/2; } // wall vertical (left)
+      else if(dx>0 && cell.E) { facingWall=true; wallAngle=Math.PI/2; } // wall vertical (right)
+      // diagonal: check both
+      if(!facingWall && (dx!==0||dy!==0)){
+        if(dy<0 && cell.N) { facingWall=true; wallAngle=0; }
+        else if(dy>0 && cell.S) { facingWall=true; wallAngle=0; }
+        else if(dx<0 && cell.W) { facingWall=true; wallAngle=Math.PI/2; }
+        else if(dx>0 && cell.E) { facingWall=true; wallAngle=Math.PI/2; }
+      }
+      if(facingWall){
+        walls.push({angle:wallAngle, dist:dist, dirX:dx, dirY:dy});
+      }
+      // door proximity check
+      if(nx===door.x && ny===door.y && dist<=R){
+        doorEcho = true;
+      }
+    }
+  }
+  // noise: add fake walls
+  const noiseN = cfg.noise * walls.length;
+  for(let i=0; i<Math.floor(noiseN); i++){
+    const a = Math.random()*Math.PI*2;
+    const d = 1+Math.floor(Math.random()*R);
+    walls.push({angle:a, dist:d, dirX:Math.cos(a), dirY:Math.sin(a), fake:true});
+  }
+  echoes.push({ x:px, y:py, walls:walls, t:0, maxT:1.8, isDoor:doorEcho });
+  // sound: ping per wall by distance
+  if(AC){
+    walls.forEach((w,i)=>{
+      if(i>6) return; // limit
+      const f = 800 - w.dist*180;
+      tone(Math.max(200,f), 0.12, 'sine', 0.06/w.dist);
+    });
+    if(doorEcho){
+      tone(600,0.15,'sine',0.2);
+      setTimeout(()=>tone(900,0.15,'sine',0.2), 100);
+    }
+  }
+}
+
+// ---------- movement ----------
+function tryMove(dx,dy){
+  if(state!=='play') return;
+  const px=player.x, py=player.y;
+  let wallName=null;
+  if(dy<0 && grid[py][px].N) wallName='N';
+  else if(dy>0 && grid[py][px].S) wallName='S';
+  else if(dx<0 && grid[px!==undefined?py:py][px].W) wallName='W';
+  else if(dx>0 && grid[py][px].E) wallName='E';
+  if(wallName){
+    tone(100,0.1,'sine',0.25);
+    return;
+  }
+  const nx=px+dx, ny=py+dy;
+  if(nx<0||nx>=cols||ny<0||ny>=rows) return;
+  player.x=nx; player.y=ny;
+  steps++;
+  tone(400+steps*15, 0.08, 'sine', 0.15);
+  spawnEcho();
+  // check door
+  if(nx===door.x && ny===door.y){
+    state='levelwin';
+    const bonus = steps < cols*cols*0.6 ? 2 : 1;
+    const pts = Math.round(cols*10*bonus);
+    score += pts;
+    arpeggio([400,600,800,1200],0.1);
+    finalEl.textContent = `Дверь! +${pts} (шагов: ${steps})`;
+    showOverlay();
+    setTimeout(()=>{ level++; newLevel(level); hideOverlay(); }, 1800);
+  }
+  updateHud();
+}
+
+// ---------- render ----------
+function cellToPixel(cx, cy){
+  const margin = 40;
+  const size = Math.min(W,H) - margin*2;
+  const cell = size / cols;
+  const ox = (W - size)/2;
+  const oy = (H - size)/2;
+  return { x: ox + cx*cell + cell/2, y: oy + cy*cell + cell/2, cell };
+}
+
+function draw(){
+  ctx.fillStyle='#060810'; ctx.fillRect(0,0,W,H);
+  if(state==='menu') return;
+
+  const {cell} = cellToPixel(0,0);
+
+  // draw echoes (arcs)
+  for(const e of echoes){
+    const alpha = Math.max(0, 1 - e.t/e.maxT);
+    const pp = cellToPixel(e.x, e.y);
+    for(const w of e.walls){
+      const r = w.dist * cell;
+      const a = (1-w.dist*0.2)*alpha;
+      const color = w.fake ? 'rgba(244,114,182,' : 'rgba(94,234,212,';
+      ctx.beginPath();
+      // draw a short arc segment at the wall position
+      const wx = pp.x + w.dirX*cell*0.5;
+      const wy = pp.y + w.dirY*cell*0.5;
+      ctx.arc(pp.x, pp.y, r, w.angle-0.4, w.angle+0.4);
+      ctx.strokeStyle = color + a.toFixed(2) + ')';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // small tick at wall position
+      ctx.beginPath();
+      ctx.arc(wx, wy, 2.5, 0, 7);
+      ctx.fillStyle = color + (a*0.8).toFixed(2) + ')';
+      ctx.fill();
+    }
+    // door echo special
+    if(e.isDoor){
+      ctx.beginPath();
+      ctx.arc(pp.x, pp.y, cell*0.8, 0, 7);
+      ctx.strokeStyle = 'rgba(250,204,21,' + (alpha*0.5).toFixed(2) + ')';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4,4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  // player
+  const pp = cellToPixel(player.x, player.y);
+  ctx.beginPath(); ctx.arc(pp.x, pp.y, 6, 0, 7);
+  ctx.fillStyle='#5eead4'; ctx.fill();
+  ctx.beginPath(); ctx.arc(pp.x, pp.y, 10, 0, 7);
+  ctx.strokeStyle='rgba(94,234,212,0.4)'; ctx.lineWidth=2; ctx.stroke();
+
+  // pulsing ring around player
+  const pulse = (performance.now()/600)%1;
+  ctx.beginPath(); ctx.arc(pp.x, pp.y, 6+pulse*14, 0, 7);
+  ctx.strokeStyle='rgba(94,234,212,'+(0.3*(1-pulse)).toFixed(2)+')'; ctx.lineWidth=1.5; ctx.stroke();
+}
+
+// ---------- loop ----------
+function loop(ts){
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (ts-lastTs)/1000||0.016); lastTs=ts;
+  if(state==='play'){
+    timeLeft -= dt;
+    const s = Math.ceil(timeLeft);
+    if(s!==lastTickSec){ lastTickSec=s; if(s<=15 && s>0) tone(1000,0.02,'sine',0.1); }
+    if(timeLeft<=0){
+      state='over';
+      finalEl.textContent = `Время! Счёт: ${score}`;
+      showOverlay();
+      tone(200,0.4,'sawtooth',0.2,80);
+    }
+    // decay echoes
+    for(let i=echoes.length-1;i>=0;i--){
+      echoes[i].t += dt;
+      if(echoes[i].t >= echoes[i].maxT) echoes.splice(i,1);
+    }
+    updateHud();
+  }
+  draw();
+}
+requestAnimationFrame(loop);
+
+function showOverlay(){ overlay.style.display='flex'; }
+function hideOverlay(){ overlay.style.display='none'; }
+
+startBtn.addEventListener('click', ()=>{
+  audio(); score=0; level=1;
+  newLevel(1); hideOverlay();
+  startBtn.textContent='Заново';
+});
+
+// ---------- input: swipe ----------
+let touchStart=null;
+cv.addEventListener('touchstart', e=>{ e.preventDefault(); const t=e.touches[0]; touchStart={x:t.clientX, y:t.clientY, time:Date.now()}; },{passive:false});
+cv.addEventListener('touchend', e=>{
+  e.preventDefault();
+  if(!touchStart) return;
+  const t=e.changedTouches[0];
+  const dx=t.clientX-touchStart.x, dy=t.clientY-touchStart.y;
+  const dist=Math.hypot(dx,dy);
+  if(dist<20){
+    // tap: move toward tap direction relative to player
+    const pp=cellToPixel(player.x,player.y);
+    if(t.clientX < pp.x - 20) tryMove(-1,0);
+    else if(t.clientX > pp.x + 20) tryMove(1,0);
+    else if(t.clientY < pp.y - 20) tryMove(0,-1);
+    else if(t.clientY > pp.y + 20) tryMove(0,1);
+  } else {
+    // swipe
+    if(Math.abs(dx)>Math.abs(dy)){
+      tryMove(dx>0?1:-1, 0);
+    } else {
+      tryMove(0, dy>0?1:-1);
+    }
+  }
+  touchStart=null;
+},{passive:false});
+
+// mouse support for desktop testing
+let mouseDown=null;
+cv.addEventListener('mousedown', e=>{ mouseDown={x:e.clientX, y:e.clientY}; });
+window.addEventListener('mouseup', e=>{
+  if(!mouseDown) return;
+  const dx=e.clientX-mouseDown.x, dy=e.clientY-mouseDown.y;
+  const dist=Math.hypot(dx,dy);
+  if(dist<15){
+    const pp=cellToPixel(player.x,player.y);
+    if(e.clientX < pp.x - 20) tryMove(-1,0);
+    else if(e.clientX > pp.x + 20) tryMove(1,0);
+    else if(e.clientY < pp.y - 20) tryMove(0,-1);
+    else if(e.clientY > pp.y + 20) tryMove(0,1);
+  } else {
+    if(Math.abs(dx)>Math.abs(dy)) tryMove(dx>0?1:-1, 0);
+    else tryMove(0, dy>0?1:-1);
+  }
+  mouseDown=null;
+});
+</script>
+</body>
+</html>
