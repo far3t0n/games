@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Echo Maze — эхо-лабиринт</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: #060912; color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center;
+    z-index: 10; font-size: 15px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #echo .val { color: #ffd27e; }
+  #steps .val { color: #ff9d7e; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(5,8,16,0.86);
+    z-index: 20; text-align: center; padding: 20px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 30px; margin-bottom: 10px; color: #7ec8ff; }
+  #overlay p { font-size: 15px; line-height: 1.5; max-width: 340px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay .big { font-size: 22px; color: #8ff0c8; margin: 10px 0; }
+  #overlay button {
+    margin-top: 18px;
+    background: #1b2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    font-size: 17px; padding: 12px 30px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="hud-item">ур. <span id="level" class="val">1</span></div>
+    <div class="hud-item">счёт <span id="score" class="val">0</span></div>
+    <div class="hud-item">эхо <span id="echo" class="val">0/3</span></div>
+    <div class="hud-item">шаги <span id="steps" class="val">0/0</span></div>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="overlay">
+    <h1>Эхо-лабиринт</h1>
+    <p>Лабиринт <b>невидим</b>. Тап посылает <b>эхо-волну</b> — она разлетается и отражается от стен (видны блики). Свайп / стрелки — <b>шаг</b> игрока. Собери геометрию из бликов и найди финиш — он невидим, пока не наступишь.</p>
+    <p>Эхо ограничены, шаги тоже. Чем меньше эхо на решённый лабиринт — тем выше счёт.</p>
+    <div class="big" id="ov-big"></div>
+    <p id="ov-sub"></p>
+    <button id="ov-btn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hud = {
+    level: document.getElementById('level'), score: document.getElementById('score'),
+    echo: document.getElementById('echo'), steps: document.getElementById('steps'),
+  };
+  const overlay = document.getElementById('overlay');
+  const ovBig = document.getElementById('ov-big');
+  const ovSub = document.getElementById('ov-sub');
+  const ovBtn = document.getElementById('ov-btn');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    computeGrid();
+  }
+  window.addEventListener('resize', resize);
+
+  // ---------- audio ----------
+  let AC = null;
+  function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; }
+  function beep(freq, dur, type, gain, slideTo) {
+    try {
+      const ac = audio();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'sine'; o.frequency.value = freq;
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+      g.gain.value = gain || 0.12;
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+  const sfx = {
+    echo: () => beep(400, 0.3, 'sine', 0.14, 200),
+    tick: (near) => beep(800, 0.03, 'square', Math.min(0.1, 0.02 + near * 0.08)),
+    step: () => beep(150, 0.05, 'sine', 0.1),
+    wall: () => beep(100, 0.1, 'sine', 0.16),
+    finish: () => { [500,700,900,1200].forEach((f,i) => setTimeout(() => beep(f, 0.1, 'sine', 0.15), i*70)); },
+    fail: () => beep(80, 0.4, 'sine', 0.2, 40),
+  };
+
+  // ---------- grid / maze ----------
+  let cols = 7, rows = 7, cell = 40, ox = 0, oy = 0;
+  let walls = [];   // walls[r][c] = {N,E,S,W} booleans (wall present)
+  let player = {r: 0, c: 0};
+  let goal = {r: 0, c: 0};
+  let echoMax = 3, echoes = [];   // {x,y,t, life}
+  let echoCharge = 3, chargeRegen = 0.35; // заряды/сек
+  let steps = 0, stepLimit = 0, echoUsed = 0;
+  let level = 1, score = 0;
+  let state = 'menu';
+  let blips = [];   // {x,y,t, life, near}
+
+  function computeGrid() {
+    const margin = 50;
+    cell = Math.floor(Math.min((W - margin*2) / cols, (H - margin*2 - 40) / rows));
+    ox = Math.floor((W - cols * cell) / 2);
+    oy = Math.floor((H - rows * cell) / 2) + 20;
+  }
+
+  function rnd(a, b) { return a + Math.floor(Math.random() * (b - a + 1)); }
+
+  function mazeSize() {
+    if (level <= 3) return 7;
+    if (level <= 6) return 9;
+    return 11;
+  }
+
+  function genMaze() {
+    cols = rows = mazeSize();
+    computeGrid();
+    // walls: grid of cells, each with N,E,S,W
+    walls = [];
+    for (let r = 0; r < rows; r++) {
+      walls[r] = [];
+      for (let c = 0; c < cols; c++) walls[r][c] = {N:1, E:1, S:1, W:1};
+    }
+    // recursive backtracker
+    const visited = [];
+    for (let r = 0; r < rows; r++) visited[r] = new Array(cols).fill(false);
+    const stack = [{r: 0, c: 0}];
+    visited[0][0] = true;
+    const dirs = [
+      {dr:-1,dc:0,w:'N',ow:'S'}, {dr:1,dc:0,w:'S',ow:'N'},
+      {dr:0,dc:-1,w:'W',ow:'E'}, {dr:0,dc:1,w:'E',ow:'W'},
+    ];
+    while (stack.length) {
+      const cur = stack[stack.length - 1];
+      const opts = dirs.filter(d => {
+        const nr = cur.r + d.dr, nc = cur.c + d.dc;
+        return nr >= 0 && nr < rows && nc >= 0 && nc < cols && !visited[nr][nc];
+      });
+      if (!opts.length) { stack.pop(); continue; }
+      const d = opts[rnd(0, opts.length - 1)];
+      const nr = cur.r + d.dr, nc = cur.c + d.dc;
+      walls[cur.r][cur.c][d.w] = 0;
+      walls[nr][nc][d.ow] = 0;
+      visited[nr][nc] = true;
+      stack.push({r: nr, c: nc});
+    }
+    // добавить несколько петель (сложнее на высоких)
+    const loops = Math.floor(level / 2);
+    for (let i = 0; i < loops; i++) {
+      const r = rnd(0, rows-1), c = rnd(0, cols-1);
+      const d = dirs[rnd(0,3)];
+      const nr = r + d.dr, nc = c + d.dc;
+      if (nr>=0 && nr<rows && nc>=0 && nc<cols) {
+        walls[r][c][d.w] = 0; walls[nr][nc][d.ow] = 0;
+      }
+    }
+    player = {r: 0, c: 0};
+    goal = {r: rows-1, c: cols-1};
+  }
+
+  function levelParams() {
+    const size = mazeSize();
+    return {
+      stepLimit: Math.floor(size * size * (level <= 3 ? 1.6 : level <= 6 ? 1.2 : 0.9)),
+      echoLife: Math.max(1.0, 2.2 - level * 0.12),
+      echoAlpha: Math.max(0.25, 0.85 - level * 0.05),
+      blind: level > 6, // глухие стены
+    };
+  }
+
+  function setupLevel() {
+    genMaze();
+    const p = levelParams();
+    steps = 0; stepLimit = p.stepLimit;
+    echoUsed = 0; echoCharge = echoMax;
+    echoes = []; blips = [];
+    state = 'play';
+    updateHud();
+  }
+
+  function updateHud() {
+    hud.level.textContent = level;
+    hud.score.textContent = score;
+    hud.echo.textContent = Math.floor(echoCharge) + '/' + echoMax;
+    hud.steps.textContent = steps + '/' + stepLimit;
+  }
+
+  // ---------- echo ----------
+  function fireEcho(x, y) {
+    if (state !== 'play') return;
+    if (echoCharge < 1) return;
+    echoCharge -= 1;
+    echoUsed++;
+    const p = levelParams();
+    echoes.push({x, y, t: 0, life: p.echoLife, alpha: p.echoAlpha});
+    sfx.echo();
+    updateHud();
+  }
+
+  // эхо отражается от стен: считаем блики, когда кольцо достигает границы клетки
+  function updateEchoes(dt) {
+    const p = levelParams();
+    for (let i = echoes.length - 1; i >= 0; i--) {
+      const e = echoes[i];
+      e.t += dt;
+      if (e.t >= e.life) { echoes.splice(i, 1); continue; }
+      // радиус кольца в px
+      const rad = e.t * 220; // скорость волны px/с
+      // проверяем пересечение кольца со стенами — генерим блики
+      // для упрощения: ищем стены в кольцевом полосе
+      checkWallBlips(e, rad, dt);
+    }
+  }
+
+  function cellCenter(r, c) { return {x: ox + c*cell + cell/2, y: oy + r*cell + cell/2}; }
+
+  function checkWallBlips(e, rad, dt) {
+    // полосы кольца: от rad-12 до rad
+    // перебираем стены в радиусе от e
+    const range = Math.ceil(rad / cell) + 2;
+    const ec = {r: Math.floor((e.y - oy) / cell), c: Math.floor((e.x - ox) / cell)};
+    for (let dr = -range; dr <= range; dr++) {
+      for (let dc = -range; dc <= range; dc++) {
+        const r = ec.r + dr, c = ec.c + dc;
+        if (r < 0 || r >= rows || c < 0 || c >= cols) continue;
+        const w = walls[r][c];
+        const cc = cellCenter(r, c);
+        // 4 стены: их центры-отрезки
+        const segs = [
+          {x: cc.x, y: oy + r*cell, horizontal: true, wall: w.N},
+          {x: ox + (c+1)*cell, y: cc.y, horizontal: false, wall: w.E},
+          {x: cc.x, y: oy + (r+1)*cell, horizontal: true, wall: w.S},
+          {x: ox + c*cell, y: cc.y, horizontal: false, wall: w.W},
+        ];
+        for (const s of segs) {
+          if (!s.wall) continue;
+          const d = Math.hypot(s.x - e.x, s.y - e.y);
+          if (Math.abs(d - rad) < 14) {
+            // блик — не спамим: проверка существующего блика близко
+            if (blips.some(b => Math.hypot(b.x - s.x, b.y - s.y) < 10 && (e.t - b.t) < 0.3)) continue;
+            const near = 1 - Math.min(1, d / (rad + 1));
+            blips.push({x: s.x, y: s.y, t: 0, life: 0.5, near});
+            if (blips.length > 60) blips.shift();
+            sfx.tick(near * 0.5);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  function updateBlips(dt) {
+    for (let i = blips.length - 1; i >= 0; i--) {
+      blips[i].t += dt;
+      if (blips[i].t >= blips[i].life) blips.splice(i, 1);
+    }
+  }
+
+  // ---------- movement ----------
+  function movePlayer(dr, dc) {
+    if (state !== 'play') return;
+    const nr = player.r + dr, nc = player.c + dc;
+    if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) return;
+    // стена?
+    const w = walls[player.r][player.c];
+    const blocked = (dr === -1 && w.N) || (dr === 1 && w.S) || (dc === -1 && w.W) || (dc === 1 && w.E);
+    steps++;
+    if (blocked) {
+      sfx.wall();
+    } else {
+      player.r = nr; player.c = nc;
+      sfx.step();
+      if (nr === goal.r && nc === goal.c) { winLevel(); return; }
+    }
+    updateHud();
+    if (steps >= stepLimit) loseLevel('шаги кончились');
+  }
+
+  function winLevel() {
+    state = 'win';
+    const saved = Math.max(0, stepLimit - steps);
+    const echoEff = Math.max(1, 6 - echoUsed); // экономия эхо
+    const bonus = 100 * level * Math.min(3, echoEff / 2);
+    score += Math.floor(bonus) + saved * 2;
+    sfx.finish();
+    updateHud();
+    showOverlay('Финиш найден!', 'Шагов осталось: ' + saved + ', эхо: ' + echoUsed, 'Счёт: ' + score, 'Дальше (ур. ' + (level+1) + ')', () => { level++; setupLevel(); });
+  }
+
+  function loseLevel(why) {
+    state = 'lose';
+    sfx.fail();
+    showOverlay('Заблудился', why, 'Счёт: ' + score, 'Ещё раз (ур. ' + level + ')', () => setupLevel());
+  }
+
+  function showOverlay(title, sub, big, btn, cb) {
+    ovBig.textContent = big || '';
+    ovSub.textContent = sub || '';
+    overlay.querySelector('h1').textContent = title;
+    ovBtn.textContent = btn;
+    ovBtn.onclick = () => { audio(); overlay.classList.add('hidden'); cb(); };
+    overlay.classList.remove('hidden');
+  }
+
+  // ---------- input ----------
+  let lastTouch = null;
+  canvas.addEventListener('pointerdown', e => {
+    const r = canvas.getBoundingClientRect();
+    lastTouch = {x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now()};
+  });
+  canvas.addEventListener('pointerup', e => {
+    if (!lastTouch) return;
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    const dx = x - lastTouch.x, dy = y - lastTouch.y;
+    const dt = performance.now() - lastTouch.t;
+    lastTouch = null;
+    if (Math.hypot(dx, dy) < 18 && dt < 400) {
+      // тап = эхо
+      fireEcho(x, y);
+    } else {
+      // свайп = шаг
+      if (Math.abs(dx) > Math.abs(dy)) movePlayer(0, dx > 0 ? 1 : -1);
+      else movePlayer(dy > 0 ? 1 : -1, 0);
+    }
+  });
+  window.addEventListener('keydown', e => {
+    if (state !== 'play') return;
+    if (e.key === 'ArrowUp') movePlayer(-1, 0);
+    else if (e.key === 'ArrowDown') movePlayer(1, 0);
+    else if (e.key === 'ArrowLeft') movePlayer(0, -1);
+    else if (e.key === 'ArrowRight') movePlayer(0, 1);
+    else if (e.key === ' ' || e.key === 'Enter') {
+      const pc = cellCenter(player.r, player.c);
+      fireEcho(pc.x, pc.y);
+    }
+  });
+
+  // ---------- render ----------
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // тёмный фон
+    ctx.fillStyle = '#060912';
+    ctx.fillRect(0, 0, W, H);
+    // эхо-кольца
+    for (const e of echoes) {
+      const rad = e.t * 220;
+      const a = e.alpha * (1 - e.t / e.life);
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, rad, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(126,200,255,' + a.toFixed(3) + ')';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // внутреннее кольцо
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, Math.max(0, rad - 8), 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(126,200,255,' + (a*0.4).toFixed(3) + ')';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    // блики на стенах
+    for (const b of blips) {
+      const a = (1 - b.t / b.life) * 0.9;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 3 + b.near * 3, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,220,140,' + a.toFixed(3) + ')';
+      ctx.fill();
+    }
+    // игрок
+    const pc = cellCenter(player.r, player.c);
+    const grd = ctx.createRadialGradient(pc.x - 3, pc.y - 3, 1, pc.x, pc.y, 12);
+    grd.addColorStop(0, '#fff2d0'); grd.addColorStop(1, '#ffb347');
+    ctx.beginPath();
+    ctx.arc(pc.x, pc.y, 11, 0, Math.PI * 2);
+    ctx.fillStyle = grd; ctx.fill();
+    ctx.strokeStyle = '#ffcf80'; ctx.lineWidth = 1.5; ctx.stroke();
+    // слабое свечение вокруг игрока (чтобы видеть, где я)
+    ctx.beginPath();
+    ctx.arc(pc.x, pc.y, cell * 0.7, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,180,80,0.12)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // ---------- loop ----------
+  let last = performance.now();
+  function loop(t) {
+    const dt = Math.min((t - last) / 1000, 0.033);
+    last = t;
+    if (state === 'play') {
+      echoCharge = Math.min(echoMax, echoCharge + chargeRegen * dt);
+      updateEchoes(dt);
+      updateBlips(dt);
+      updateHud();
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  genMaze();
+  requestAnimationFrame(loop);
+  ovBtn.onclick = () => { audio(); level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); };
+})();
+</script>
+</body>
+</html>
