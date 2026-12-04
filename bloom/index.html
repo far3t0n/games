@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🌱 Bloom — росток</title>
+<style>
+:root { --bg:#050810; --panel:#0b1120; --accent:#4ade80; --accent2:#facc15; --warn:#f87171; --water:#5eead4; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; user-select:none; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(5,8,16,.92), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#dry b { color:var(--warn); }
+#hint { position:fixed; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--dim); z-index:5; pointer-events:none; padding:0 16px; }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(5,8,16,.95); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:30px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:420px; line-height:1.55; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#050810; border:none; padding:12px 36px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:20px; color:var(--accent2); margin-bottom:10px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span>клетки <b id="cells">0</b></span>
+  <span id="dry">сухо <b>0</b>с</span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<div id="hint">веди пальцем — росток тянется к памяти твоего следа, а не к пальцу. поймай свет следом</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>🌱 Bloom</h1>
+  <div id="final"></div>
+  <p id="desc">Росток не слушает твой палец — он тянется к <b>остаточному полю</b>: затухающей памяти твоего движения (0.5–1.5 с). Свет (вода) движется сам по процедурной траектории. Пей, когда <i>след</i> ростка касается света. Стебель растёт — инерция растёт. Сухость K секунд — росток сохнет.</p>
+  <button id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+'use strict';
+var cv = document.getElementById('cv');
+var ctx = cv.getContext('2d');
+var elLvl = document.getElementById('lvl');
+var elCells = document.getElementById('cells');
+var elDry = document.getElementById('dry');
+var elScore = document.getElementById('score');
+var overlay = document.getElementById('overlay');
+var finalEl = document.getElementById('final');
+var descEl = document.getElementById('desc');
+var startBtn = document.getElementById('start');
+
+var W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Web Audio ----------
+var AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; }
+function tone(f0, f1, dur, type, gain) {
+  var a = audio(); var o = a.createOscillator(); var g = a.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f0, a.currentTime);
+  if (f1 !== f0) o.frequency.linearRampToValueAtTime(f1, a.currentTime + dur);
+  g.gain.setValueAtTime(gain || 0.05, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
+  o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + dur + 0.02);
+}
+function noise(dur, gain) {
+  var a = audio(); var len = a.sampleRate * dur; var buf = a.createBuffer(1, len, a.sampleRate);
+  var d = buf.getChannelData(0); for (var i = 0; i < len; i++) d[i] = (Math.random()*2-1) * (1 - i/len);
+  var s = a.createBufferSource(); s.buffer = buf; var g = a.createGain(); g.gain.value = gain || 0.03;
+  s.connect(g); g.connect(a.destination); s.start();
+}
+var sfx = {
+  drink: function(){ tone(600, 900, 0.08, 'sine', 0.08); },
+  grow: function(){ tone(300, 300, 0.04, 'square', 0.03); },
+  near: function(){ tone(1200, 1200, 0.05, 'sine', 0.02); },
+  whist: function(){ tone(2000, 2400, 0.12, 'sine', 0.01); },
+  crack: function(){ tone(150, 90, 0.1, 'sawtooth', 0.06); },
+  dryover: function(){ tone(80, 40, 0.5, 'sawtooth', 0.07); },
+  arp: function(){ tone(500,500,0.09,'sine',0.05); setTimeout(function(){tone(700,700,0.09,'sine',0.05);},90); setTimeout(function(){tone(900,900,0.12,'sine',0.05);},180); }
+};
+
+// ---------- levels ----------
+var LVLS = [
+  { sp:0.30, decay:1.5, K:20, shadow:0, lights:1 },
+  { sp:0.35, decay:1.5, K:20, shadow:0, lights:1 },
+  { sp:0.60, decay:1.0, K:15, shadow:0, lights:1 },
+  { sp:0.70, decay:1.0, K:15, shadow:0, lights:1 },
+  { sp:1.00, decay:0.7, K:12, shadow:1, lights:1 },
+  { sp:1.15, decay:0.7, K:12, shadow:1, lights:1 },
+  { sp:1.40, decay:0.5, K:10, shadow:1, lights:2 },
+  { sp:1.60, decay:0.5, K:10, shadow:1, lights:2 }
+];
+var TRAIL_N = 50;
+
+// ---------- state ----------
+var state = 'menu'; // menu | play | over
+var t = 0, elapsed = 0;
+var level = 0, cells = 0, score = 0, dryTime = 0;
+var sprout = { x:0, y:0, vx:0, vy:0 };
+var stem = []; // list of {x,y} — стебель
+var trail = []; // [{x,y,t}]
+var lights = [];
+var lastNear = 0, lastWhist = 0, lastCrack = -10;
+var perlinT = Math.random()*1000;
+
+function baseSpeed(l) { return Math.min(W,H) * 0.25 * LVLS[l].sp; }
+
+function initLights() {
+  lights = [];
+  var n = LVLS[level].lights;
+  for (var i = 0; i < n; i++) {
+    lights.push({ x: W*(0.2+0.6*Math.random()), y: H*(0.25+0.5*Math.random()),
+                  px:0, py:0, seed: Math.random()*1000, shadow: LVLS[level].shadow && i===0 });
+  }
+  for (var j = 0; j < n; j++) { lights[j].px = lights[j].x; lights[j].py = lights[j].y; }
+}
+
+function startGame() {
+  audio();
+  state = 'play'; t = 0; elapsed = 0; level = 0; cells = 0; score = 0; dryTime = 0;
+  stem = [];
+  sprout = { x: W/2, y: H*0.85, vx:0, vy:0 };
+  trail = [];
+  initLights();
+  overlay.style.display = 'none';
+}
+
+function gameOver() {
+  state = 'over';
+  sfx.dryover();
+  finalEl.style.display = 'block';
+  finalEl.textContent = 'сох на уровне ' + (level+1) + ' • счёт ' + score;
+  descEl.innerHTML = 'Росток высох. Клеток: ' + cells + '. Веди след дальше — росток пьёт из <i>памяти</i> твоего движения.';
+  startBtn.textContent = 'Ещё раз';
+  overlay.style.display = 'flex';
+}
+
+function levelUp() {
+  level++;
+  if (level >= LVLS.length) level = LVLS.length - 1;
+  initLights();
+  sfx.arp();
+}
+
+// ---------- input ----------
+function pointerPos(e) {
+  var r = cv.getBoundingClientRect();
+  var p = e.touches ? e.touches[0] : e;
+  return { x: p.clientX - r.left, y: p.clientY - r.top };
+}
+function addTrail(p) {
+  trail.push({ x:p.x, y:p.y, t:elapsed });
+  if (trail.length > TRAIL_N) trail.shift();
+}
+cv.addEventListener('touchstart', function(e){ e.preventDefault(); if (state==='play') addTrail(pointerPos(e)); }, {passive:false});
+cv.addEventListener('touchmove', function(e){ e.preventDefault(); if (state==='play') addTrail(pointerPos(e)); }, {passive:false});
+cv.addEventListener('mousedown', function(e){ if (state==='play') addTrail(pointerPos(e)); });
+cv.addEventListener('mousemove', function(e){ if (state==='play' && e.buttons) addTrail(pointerPos(e)); });
+
+startBtn.addEventListener('click', startGame);
+
+// ---------- residual field ----------
+function fieldCenter() {
+  var decay = LVLS[level].decay;
+  var sumW = 0, sx = 0, sy = 0;
+  for (var i = 0; i < trail.length; i++) {
+    var age = elapsed - trail[i].t;
+    if (age > decay) continue;
+    var w = Math.exp(-age / (decay * 0.5));
+    sumW += w; sx += trail[i].x * w; sy += trail[i].y * w;
+  }
+  if (sumW < 0.05) return { x: sprout.x, y: sprout.y, w: 0 };
+  return { x: sx/sumW, y: sy/sumW, w: sumW };
+}
+function fieldRadius() {
+  return 34 + 26 * Math.min(1, LVLS[level].decay / 1.5);
+}
+
+// ---------- update ----------
+function update(dt) {
+  t += dt; elapsed += dt;
+  var L = LVLS[level];
+
+  // lights procedural: perlin-ish drift + speed, reflection off walls, shadow zone
+  for (var i = 0; i < lights.length; i++) {
+    var lt = lights[i];
+    lt.seed += dt * 0.3;
+    var sp = baseSpeed(level);
+    var nx = Math.sin(lt.seed*1.7) + Math.sin(lt.seed*0.53 + 2.1)*0.7;
+    var ny = Math.cos(lt.seed*1.3 + 1.2) + Math.sin(lt.seed*0.71 + 4.0)*0.7;
+    lt.x += nx * sp * dt;
+    lt.y += ny * sp * dt;
+    var m = 30;
+    if (lt.x < m) { lt.x = m; if (lt.shadow) { lt.x += nx*sp*dt*0; } }
+    if (lt.x > W-m) lt.x = W-m;
+    if (lt.y < m) lt.y = m;
+    if (lt.y > H-m) lt.y = H-m;
+  }
+
+  var fc = fieldCenter();
+  var fr = fieldRadius();
+
+  // sprout: inertia + friction, pulled to residual field
+  var mass = 1 + stem.length * 0.12;
+  var ax = (fc.x - sprout.x) * 2.2 / mass;
+  var ay = (fc.y - sprout.y) * 2.2 / mass;
+  sprout.vx = (sprout.vx + ax*dt) * (1 - 0.9*dt);
+  sprout.vy = (sprout.vy + ay*dt) * (1 - 0.9*dt);
+  sprout.x += sprout.vx * dt;
+  sprout.y += sprout.vy * dt;
+  var sm = 12;
+  if (sprout.x < sm) { sprout.x = sm; sprout.vx *= -0.4; }
+  if (sprout.x > W-sm) { sprout.x = W-sm; sprout.vx *= -0.4; }
+  if (sprout.y < sm) { sprout.y = sm; sprout.vy *= -0.4; }
+  if (sprout.y > H-sm) { sprout.y = H-sm; sprout.vy *= -0.4; }
+
+  // stem: follows sprout with delay (каждая клетка за предыдущей)
+  var tip = stem[0] || sprout;
+  for (var s = 0; s < stem.length; s++) {
+    var seg = stem[s];
+    var prev = s === 0 ? sprout : stem[s-1];
+    var dx = prev.x - seg.x, dy = prev.y - seg.y;
+    var d = Math.hypot(dx, dy);
+    var gap = 14;
+    if (d > gap) {
+      var f = Math.min(1, d - gap);
+      seg.x += dx/d * f; seg.y += dy/d * f;
+    }
+  }
+
+  // drinking: field overlaps light
+  var drank = false;
+  for (var k = 0; k < lights.length; k++) {
+    var lt2 = lights[k];
+    var dd = Math.hypot(fc.x - lt2.x, fc.y - lt2.y);
+    var mult = (lt2.shadow && (lt2.x < 60 || lt2.x > W-60 || lt2.y < 60 || lt2.y > H-60)) ? 2 : 1;
+    if (dd < fr * 1.4) {
+      drank = true;
+      cells += mult;
+      dryTime = 0;
+      stem.push({ x: sprout.x, y: sprout.y });
+      if (stem.length > 40) stem.shift();
+      sfx.drink();
+      score += 10 * mult;
+      if (cells % 12 === 0) { levelUp(); score += cells; }
+    } else if (dd < fr * 3 && elapsed - lastNear > 0.5) {
+      lastNear = elapsed; sfx.near();
+    }
+  }
+  if (drank) { sfx.grow(); }
+
+  // dryness
+  if (!drank) {
+    dryTime += dt;
+    if (dryTime > L.K * 0.5 && elapsed - lastCrack > 1.2) { lastCrack = elapsed; sfx.crack(); }
+    if (dryTime >= L.K) { gameOver(); return; }
+    score = Math.max(0, score - Math.floor(dryTime) * 3 * dt);
+  }
+
+  // light speed-up whist
+  if (elapsed - lastWhist > 6 && L.sp > 0.5) { lastWhist = elapsed; sfx.whist(); }
+
+  elLvl.textContent = level + 1;
+  elCells.textContent = cells;
+  elDry.textContent = Math.floor(dryTime) + 'с';
+  elScore.textContent = Math.floor(score);
+}
+
+// ---------- render ----------
+function draw() {
+  ctx.fillStyle = '#050810';
+  ctx.fillRect(0, 0, W, H);
+
+  if (state === 'menu') return;
+
+  var L = LVLS[level];
+
+  // trail (след игрока — тусклый)
+  for (var i = 0; i < trail.length; i++) {
+    var age = elapsed - trail[i].t;
+    if (age > L.decay) continue;
+    var a = Math.exp(-age / (L.decay*0.5)) * 0.25;
+    ctx.fillStyle = 'rgba(94,234,212,' + a.toFixed(3) + ')';
+    ctx.beginPath(); ctx.arc(trail[i].x, trail[i].y, 2.5, 0, 6.283); ctx.fill();
+  }
+
+  // residual field (остаточное поле)
+  var fc = fieldCenter();
+  var fr = fieldRadius();
+  if (fc.w > 0.05) {
+    var gr = ctx.createRadialGradient(fc.x, fc.y, 4, fc.x, fc.y, fr);
+    gr.addColorStop(0, 'rgba(74,222,128,0.28)');
+    gr.addColorStop(1, 'rgba(74,222,128,0)');
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.arc(fc.x, fc.y, fr, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = 'rgba(74,222,128,0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(fc.x, fc.y, fr, 0, 6.283); ctx.stroke();
+  }
+
+  // stem
+  if (stem.length) {
+    ctx.strokeStyle = '#166534';
+    ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(sprout.x, sprout.y);
+    for (var s = 0; s < stem.length; s++) ctx.lineTo(stem[s].x, stem[s].y);
+    ctx.stroke();
+    for (var s2 = 0; s2 < stem.length; s2 += 2) {
+      ctx.fillStyle = 'rgba(74,222,128,0.5)';
+      ctx.beginPath(); ctx.arc(stem[s2].x, stem[s2].y, 3, 0, 6.283); ctx.fill();
+    }
+  }
+
+  // sprout
+  ctx.fillStyle = '#4ade80';
+  ctx.beginPath(); ctx.arc(sprout.x, sprout.y, 9, 0, 6.283); ctx.fill();
+  ctx.fillStyle = 'rgba(74,222,128,0.25)';
+  ctx.beginPath(); ctx.arc(sprout.x, sprout.y, 15, 0, 6.283); ctx.fill();
+
+  // lights (вода)
+  for (var k = 0; k < lights.length; k++) {
+    var lt = lights[k];
+    var g2 = ctx.createRadialGradient(lt.x, lt.y, 2, lt.x, lt.y, 26);
+    g2.addColorStop(0, 'rgba(94,234,212,0.95)');
+    g2.addColorStop(1, 'rgba(94,234,212,0)');
+    ctx.fillStyle = g2;
+    ctx.beginPath(); ctx.arc(lt.x, lt.y, 26, 0, 6.283); ctx.fill();
+    ctx.fillStyle = '#e0fbf7';
+    ctx.beginPath(); ctx.arc(lt.x, lt.y, 5, 0, 6.283); ctx.fill();
+    if (lt.shadow) {
+      // тень: зона у стен пьётся вдвое — подсветка
+      ctx.strokeStyle = 'rgba(250,204,21,0.25)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(6, 6, W-12, H-12);
+    }
+  }
+
+  // dryness warning bar
+  if (state === 'play') {
+    var dp = dryTime / L.K;
+    if (dp > 0.3) {
+      ctx.fillStyle = 'rgba(248,113,113,' + (0.15 + 0.5*dp) + ')';
+      ctx.fillRect(0, H-4, W * dp, 4);
+    }
+  }
+}
+
+var lastT = performance.now();
+function loop(now) {
+  var dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  if (state === 'play') update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
