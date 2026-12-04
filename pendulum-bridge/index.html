@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Pendulum Bridge — мост маятника</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0a0e1a;
+    color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center;
+    z-index: 10; font-size: 15px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #rods .val { color: #ffd27e; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(5,8,16,0.82);
+    z-index: 20; text-align: center; padding: 20px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h1 { font-size: 30px; margin-bottom: 10px; color: #7ec8ff; }
+  #overlay p { font-size: 15px; line-height: 1.5; max-width: 340px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay .big { font-size: 22px; color: #8ff0c8; margin: 10px 0; }
+  #overlay button {
+    margin-top: 18px;
+    background: #1b2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    font-size: 17px; padding: 12px 30px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="hud-item">ур. <span id="level" class="val">1</span></div>
+    <div class="hud-item">счёт <span id="score" class="val">0</span></div>
+    <div class="hud-item">стержни <span id="rods" class="val">0</span></div>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div id="overlay">
+    <h1>Мост маятника</h1>
+    <p>Маятник качается от точки подвеса. Тапай по опорным точкам — от текущей точки подвеса ставится стержень. Если маятник <b>зацепится</b> за конец тержня — подвес переедет туда и качнётся дальше.</p>
+    <p>Цель: довести маятник до <b style="color:#8ff0c8">ФИНИША</b> (зелёная точка). Стержни ограничены — экономия = бонус.</p>
+    <div class="big" id="ov-big"></div>
+    <p id="ov-sub"></p>
+    <button id="ov-btn">Играть</button>
+  </div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hud = { level: document.getElementById('level'), score: document.getElementById('score'), rods: document.getElementById('rods') };
+  const overlay = document.getElementById('overlay');
+  const ovBig = document.getElementById('ov-big');
+  const ovSub = document.getElementById('ov-sub');
+  const ovBtn = document.getElementById('ov-btn');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- audio ----------
+  let AC = null;
+  function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; }
+  function beep(freq, dur, type, gain, slideTo) {
+    try {
+      const ac = audio();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'sine'; o.frequency.value = freq;
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+      g.gain.value = gain || 0.12;
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+  const sfx = {
+    rod: () => beep(300, 0.04, 'square', 0.1),
+    hook: () => beep(700, 0.06, 'sine', 0.15),
+    finish: () => { [500,650,800,1000].forEach((f,i) => setTimeout(() => beep(f, 0.1, 'sine', 0.15), i*70)); },
+    fail: () => beep(120, 0.25, 'sine', 0.2, 60),
+    whoosh: (v) => { if (v > 0.08) beep(90, 0.05, 'sine', Math.min(0.05, v*0.04)); },
+  };
+
+  // ---------- state ----------
+  let level = 1, score = 0;
+  let pts = [];        // опорные точки {x,y,used}
+  let rods = [];       // стержни {a:pt, b:pt, hooked}
+  let startPt = null, goalPt = null;
+  let rodLimit = 0, rodUsed = 0;
+  // маятник
+  let pivot = null;    // текущая точка подвеса
+  let ang = 0, omega = 0;
+  let L = 0;           // длина нити
+  const G = 1400;      // гравитация px/s^2
+  const HOOK_R = 14;   // радиус зацепа
+  let state = 'menu';  // menu | play | win | lose
+  let stuckTimer = 0, stuckPivot = null, lowEnergy = 0;
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  function setupLevel() {
+    pts = []; rods = []; rodUsed = 0;
+    const n = Math.min(6 + Math.floor((level - 1) * 1.4), 16);
+    const margin = 70;
+    let attempts = 0;
+    while (pts.length < n && attempts < 500) {
+      attempts++;
+      const p = { x: rnd(margin, W - margin), y: rnd(margin + 40, H - margin), used: false };
+      if (pts.every(q => Math.hypot(q.x - p.x, q.y - p.y) > 75)) pts.push(p);
+    }
+    // старт — левая верхняя область, финиш — правая нижняя
+    startPt = pts.reduce((b, p) => (p.x + (H - p.y)*0.2 < b.x + (H - b.y)*0.2 ? p : b));
+    goalPt = pts.reduce((b, p) => (p.x - (H - p.y)*0.2 > b.x - (H - b.y)*0.2 ? p : b));
+    if (goalPt === startPt && pts.length > 1) goalPt = pts.find(p => p !== startPt);
+    rodLimit = Math.min(4 + Math.floor((level - 1) / 2), 9);
+    L = Math.min(W, H) * (0.24 - Math.min(0.06, level * 0.005));
+    pivot = startPt;
+    ang = Math.PI / 2;       // начать горизонтально
+    omega = 0;
+    stuckTimer = 0; stuckPivot = null; lowEnergy = 0;
+    state = 'play';
+    updateHud();
+  }
+
+  function updateHud() {
+    hud.level.textContent = level;
+    hud.score.textContent = score;
+    hud.rods.textContent = (rodLimit - rodUsed) + '/' + rodLimit;
+  }
+
+  // ---------- physics ----------
+  function step(dt) {
+    if (state !== 'play') return;
+    // маятник: d2ang = -(G/L) sin(ang)
+    const alpha = -(G / L) * Math.sin(ang);
+    omega += alpha * dt;
+    omega *= (1 - 0.012 * dt); // лёгкое сопротивление
+    ang += omega * dt;
+    sfx.whoosh(Math.abs(omega));
+
+    const bx = pivot.x + L * Math.sin(ang);
+    const by = pivot.y + L * Math.cos(ang);
+
+    // зацеп за концы стержней / финиш
+    for (const r of rods) {
+      if (r.hooked) continue;
+      const d = Math.hypot(bx - r.b.x, by - r.b.y);
+      if (d < HOOK_R && Math.abs(omega) > 0.3) {
+        r.hooked = true;
+        pivot = r.b;
+        // пересчитать угол относительно нового подвеса
+        ang = Math.atan2(bx - pivot.x, by - pivot.y);
+        sfx.hook();
+        stuckTimer = 0;
+        break;
+      }
+    }
+    // финиш
+    const dg = Math.hypot(bx - goalPt.x, by - goalPt.y);
+    if (dg < HOOK_R && Math.abs(omega) > 0.3) {
+      winLevel();
+      return;
+    }
+    // провал: маятник застрял на одном подвесе (низкая энергия долго)
+    const energy = Math.abs(omega);
+    if (energy < 0.5) { lowEnergy += dt; } else lowEnergy = 0;
+    if (lowEnergy > 2.5 && rodUsed >= rodLimit) { loseLevel(); return; }
+  }
+
+  function winLevel() {
+    state = 'win';
+    const saved = rodLimit - rodUsed;
+    const bonus = 100 * level + saved * 50;
+    score += bonus;
+    sfx.finish();
+    updateHud();
+    showOverlay('Мост готов!', 'Стержней сэкономлено: ' + saved, 'Счёт: ' + score, 'Дальше (ур. ' + (level+1) + ')', () => { level++; setupLevel(); });
+  }
+
+  function loseLevel() {
+    state = 'lose';
+    sfx.fail();
+    showOverlay('Маятник застрял', 'Стержни кончились, а маятник не дотянулся', 'Счёт: ' + score, 'Ещё раз (ур. ' + level + ')', () => setupLevel());
+  }
+
+  function showOverlay(title, sub, big, btn, cb) {
+    ovBig.textContent = big || '';
+    ovSub.textContent = sub || '';
+    overlay.querySelector('h1').textContent = title;
+    ovBtn.textContent = btn;
+    ovBtn.onclick = () => { audio(); overlay.classList.add('hidden'); cb(); };
+    overlay.classList.remove('hidden');
+  }
+
+  // ---------- input ----------
+  function tap(x, y) {
+    if (state !== 'play') return;
+    // найти ближайшую точку в радиусе
+    let best = null, bd = 34;
+    for (const p of pts) {
+      if (p === pivot) continue;
+      const d = Math.hypot(p.x - x, p.y - y);
+      if (d < bd) { bd = d; best = p; }
+    }
+    if (!best) return;
+    if (rodUsed >= rodLimit) return;
+    rods.push({ a: pivot, b: best, hooked: false });
+    rodUsed++;
+    best.used = true;
+    sfx.rod();
+    updateHud();
+  }
+  canvas.addEventListener('pointerdown', e => {
+    const r = canvas.getBoundingClientRect();
+    tap(e.clientX - r.left, e.clientY - r.top);
+  });
+
+  // ---------- render ----------
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // фон-сетка
+    ctx.strokeStyle = 'rgba(60,80,130,0.08)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += 44) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+    for (let y = 0; y < H; y += 44) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+    // стержни
+    for (const r of rods) {
+      ctx.strokeStyle = r.hooked ? 'rgba(126,200,255,0.9)' : 'rgba(255,210,126,0.55)';
+      ctx.lineWidth = r.hooked ? 4 : 3;
+      ctx.beginPath(); ctx.moveTo(r.a.x, r.a.y); ctx.lineTo(r.b.x, r.b.y); ctx.stroke();
+    }
+    // опорные точки
+    for (const p of pts) {
+      const isPivot = p === pivot;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, isPivot ? 9 : (p === goalPt ? 10 : 6), 0, Math.PI * 2);
+      ctx.fillStyle = p === goalPt ? '#4be08a' : (isPivot ? '#7ec8ff' : (p.used ? 'rgba(126,200,255,0.35)' : 'rgba(160,180,220,0.5)'));
+      ctx.fill();
+      if (p === goalPt) {
+        ctx.font = '12px sans-serif'; ctx.fillStyle = '#4be08a'; ctx.textAlign = 'center';
+        ctx.fillText('ФИНИШ', p.x, p.y - 16);
+      }
+      if (isPivot) {
+        ctx.font = '12px sans-serif'; ctx.fillStyle = '#7ec8ff'; ctx.textAlign = 'center';
+        ctx.fillText('подвес', p.x, p.y + 24);
+      }
+    }
+    // маятник
+    const bx = pivot.x + L * Math.sin(ang);
+    const by = pivot.y + L * Math.cos(ang);
+    ctx.strokeStyle = 'rgba(220,230,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(pivot.x, pivot.y); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.beginPath(); ctx.arc(bx, by, 13, 0, Math.PI * 2);
+    const grd = ctx.createRadialGradient(bx - 4, by - 4, 2, bx, by, 13);
+    grd.addColorStop(0, '#fff2d0'); grd.addColorStop(1, '#ffb347');
+    ctx.fillStyle = grd; ctx.fill();
+    ctx.strokeStyle = '#ffcf80'; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+
+  // ---------- loop ----------
+  let last = performance.now();
+  function loop(t) {
+    const dt = Math.min((t - last) / 1000, 0.033);
+    last = t;
+    step(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  ovBtn.onclick = () => { audio(); level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); };
+})();
+</script>
+</body>
+</html>
