@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🧭 Инерциальный компас — inertial-compass</title>
+<style>
+:root { --bg:#0a0a0f; --card:#1a1a2e; --fg:#e0e0e0; --mut:#8a8f9c; --acc:#00ff88; --bad:#ff4466; --border:#2a2a4a; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; overflow:hidden; }
+.wrap { max-width:520px; margin:0 auto; height:100%; display:flex; flex-direction:column; padding:10px; }
+h1 { font-size:16px; margin:0 0 4px; color:var(--acc); }
+.sub { color:var(--mut); font-size:11px; margin:0 0 8px; }
+.hud { display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px; }
+.hud b { color:var(--acc); }
+.hud .bad { color:var(--bad); }
+canvas { flex:1; width:100%; border:1px solid var(--border); border-radius:10px; touch-action:none; cursor:pointer; }
+.overlay { position:fixed; inset:0; background:rgba(10,10,15,.92); display:flex; align-items:center; justify-content:center; z-index:10; }
+.panel { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px 28px; text-align:center; max-width:320px; }
+.panel h2 { margin:0 0 10px; color:var(--acc); font-size:20px; }
+.panel p { color:var(--mut); font-size:13px; line-height:1.5; margin:0 0 16px; }
+.panel .big { font-size:28px; color:var(--fg); margin:8px 0; }
+button { background:var(--acc); color:#0a0a0f; border:none; padding:12px 24px; border-radius:8px; font-size:15px; font-weight:bold; cursor:pointer; }
+button:active { transform:scale(.96); }
+.hidden { display:none !important; }
+#mute { position:fixed; top:10px; right:10px; background:var(--card); border:1px solid var(--border); color:var(--fg); border-radius:8px; padding:6px 10px; font-size:13px; z-index:5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🧭 Инерциальный компас</h1>
+  <p class="sub">Ты видишь только тень стрелки (cos θ). Тап — импульс. Удержи θ в секторе.</p>
+  <div class="hud">
+    <span>Ур. <b id="lvl">1</b></span>
+    <span>Счёт <b id="score">0</b></span>
+    <span>Таймер <b id="timer">0.0</b></span>
+  </div>
+  <canvas id="cv"></canvas>
+</div>
+<button id="mute">🔊</button>
+<div class="overlay" id="ov">
+  <div class="panel" id="panel"></div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+"use strict";
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W, H, cx, cy, R;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const r = cv.getBoundingClientRect();
+  W = r.width; H = r.height;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cx = W / 2; cy = H / 2;
+  R = Math.min(W, H) * 0.38;
+}
+window.addEventListener('resize', resize);
+
+// --- Audio (Web Audio API) ---
+let AC = null, muted = false;
+function audio() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function beep(freq, dur, gain, type, slideTo) {
+  if (muted) return;
+  const ac = audio();
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (slideTo) o.frequency.linearRampToValueAtTime(slideTo, ac.currentTime + dur);
+  g.gain.setValueAtTime(gain, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(g).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+function arpeggio() {
+  [400, 600, 800].forEach((f, i) => setTimeout(() => beep(f, 0.12, 0.08, 'triangle'), i * 90));
+}
+document.getElementById('mute').onclick = () => {
+  muted = !muted;
+  document.getElementById('mute').textContent = muted ? '🔇' : '🔊';
+};
+
+// --- Game state ---
+const levels = [
+  { wt: 0,    sector: 15, friction: 2.2, K: 30, blind: 0 },
+  { wt: 0,    sector: 15, friction: 2.0, K: 35, blind: 0 },
+  { wt: 0.15, sector: 15, friction: 1.8, K: 40, blind: 0 },
+  { wt: 0.25, sector: 15, friction: 1.6, K: 45, blind: 0 },
+  { wt: 0.30, sector: 13, friction: 1.5, K: 50, blind: 0.25 },
+  { wt: 0.35, sector: 11, friction: 1.4, K: 55, blind: 0.4 },
+  { wt: 0.45, sector: 9,  friction: 1.2, K: 60, blind: 0.55 },
+  { wt: 0.55, sector: 8,  friction: 1.1, K: 65, blind: 0.7 },
+];
+const D2R = Math.PI / 180;
+
+let st = null;
+function startLevel(lv) {
+  const L = levels[Math.min(lv, levels.length - 1)];
+  st = {
+    lv, th: (Math.random() * 40 - 20) * D2R, w: 0,
+    wt: L.wt, sector: L.sector * D2R, fric: L.friction, K: L.K, blind: L.blind,
+    thTarget: 0, held: 0, outT: 0, score: 0, t: 0, blindT: 0, over: false,
+  };
+  updateHUD();
+}
+function updateHUD() {
+  document.getElementById('lvl').textContent = st.lv + 1;
+  document.getElementById('score').textContent = st.score;
+  const el = document.getElementById('timer');
+  el.textContent = Math.max(0, st.K - st.held).toFixed(1);
+  el.className = st.held >= st.K ? '' : (st.outT > 1 ? 'bad' : '');
+}
+
+// --- Input: tap = impulse in tap direction ---
+cv.addEventListener('pointerdown', (e) => {
+  if (!st || st.over) return;
+  audio();
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left - cx, y = e.clientY - r.top - cy;
+  // impulse direction: tap left of center => negative angular kick, right => positive
+  const dir = x >= 0 ? 1 : -1;
+  const power = 0.55 + Math.min(Math.abs(x) / R, 1) * 0.5;
+  st.w += dir * power;
+  beep(300, 0.05, 0.06, 'square');
+});
+
+// --- Update ---
+let last = 0, rotOsc = null;
+function update(dt) {
+  if (!st || st.over) return;
+  st.t += dt;
+  st.thTarget = st.wt * st.t;
+  st.w -= st.fric * st.w * dt;      // friction
+  st.th += st.w * dt;               // integrate
+
+  // blind zone: |cos(th)| < 0.1 -> feedback lost
+  const cosTh = Math.cos(st.th);
+  if (st.blind > 0 && Math.abs(cosTh) < 0.1) {
+    st.blindT = 1.5;
+  } else {
+    st.blindT = Math.max(0, st.blindT - dt);
+  }
+
+  // sector check
+  let d = st.th - st.thTarget;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  const inSec = Math.abs(d) <= st.sector;
+  if (inSec) {
+    st.held += dt;
+    st.outT = 0;
+  } else {
+    st.outT += dt;
+    beep(400, 0.1, 0.05, 'sawtooth');
+    if (st.outT > 2) { gameOver(); return; }
+  }
+
+  if (st.held >= st.K) { levelComplete(); return; }
+
+  // rotation hum
+  if (rotOsc && rotOsc.gain) {
+    rotOsc.frequency.value = 200 + Math.min(Math.abs(st.w) * 120, 200);
+    rotOsc.gain.value = Math.min(Math.abs(st.w) * 0.03, 0.03);
+  }
+  updateHUD();
+}
+
+let lastOut = 0;
+// retrigger out beep at most every 0.5s
+const _update = update;
+
+function levelComplete() {
+  st.score += Math.floor(st.K * 10);
+  arpeggio();
+  st.over = true;
+  if (rotOsc && rotOsc.gain) { rotOsc.gain.value = 0; }
+  showOverlay(`<h2>Уровень ${st.lv + 1} пройден!</h2>
+    <div class="big">+${Math.floor(st.K * 10)}</div>
+    <p>Счёт: ${st.score}</p>
+    <button id="next">Дальше →</button>`);
+  document.getElementById('next').onclick = () => {
+    hideOverlay();
+    startLevel(st.lv + 1);
+  };
+}
+function gameOver() {
+  st.over = true;
+  beep(100, 0.4, 0.08, 'sawtooth', 50);
+  if (rotOsc && rotOsc.gain) rotOsc.gain.value = 0;
+  showOverlay(`<h2>💥 Game over</h2>
+    <div class="big">${st.score}</div>
+    <p>Уровень ${st.lv + 1} — θ ушёл за сектор</p>
+    <button id="retry">Заново</button>`);
+  document.getElementById('retry').onclick = () => {
+    hideOverlay();
+    startLevel(0);
+  };
+}
+
+// --- Render ---
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  if (!st) return;
+
+  // axis
+  ctx.strokeStyle = '#2a2a4a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - R - 30, cy);
+  ctx.lineTo(cx + R + 30, cy);
+  ctx.stroke();
+
+  const cosTh = Math.cos(st.th);
+  const blind = st.blindT > 0;
+
+  // sector markers on axis: cos(thTarget ± sector)
+  const m1 = Math.cos(st.thTarget + st.sector);
+  const m2 = Math.cos(st.thTarget - st.sector);
+  ctx.strokeStyle = '#00ff8855';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(cx + m1 * R, cy - 22); ctx.lineTo(cx + m1 * R, cy + 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx + m2 * R, cy - 22); ctx.lineTo(cx + m2 * R, cy + 22); ctx.stroke();
+
+  // sector zone (between markers, on the side of target)
+  const tCos = Math.cos(st.thTarget);
+  const lo = Math.min(m1, m2), hi = Math.max(m1, m2);
+  ctx.fillStyle = 'rgba(0,255,136,0.07)';
+  ctx.fillRect(cx + lo * R, cy - 18, (hi - lo) * R, 36);
+
+  // target marker
+  ctx.strokeStyle = '#6aa3ff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx + tCos * R, cy - 14); ctx.lineTo(cx + tCos * R, cy + 14); ctx.stroke();
+
+  // shadow (projection point)
+  if (!blind) {
+    const px = cx + cosTh * R;
+    const inSec = Math.abs(normAngle(st.th - st.thTarget)) <= st.sector;
+    ctx.fillStyle = inSec ? '#00ff88' : '#ff4466';
+    ctx.beginPath(); ctx.arc(px, cy, 10, 0, Math.PI * 2); ctx.fill();
+    // glow
+    ctx.fillStyle = inSec ? 'rgba(0,255,136,0.2)' : 'rgba(255,68,102,0.2)';
+    ctx.beginPath(); ctx.arc(px, cy, 18, 0, Math.PI * 2); ctx.fill();
+  } else {
+    // blind: question mark where shadow should be
+    ctx.fillStyle = '#ff4466';
+    ctx.font = 'bold 20px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('?', cx + tCos * R, cy + 7);
+  }
+
+  // compass needle (faint, shows real angle)
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-st.th);
+  ctx.strokeStyle = 'rgba(224,224,224,0.25)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(R + 20, 0);
+  ctx.stroke();
+  // arrow head
+  ctx.beginPath();
+  ctx.moveTo(R + 20, 0);
+  ctx.lineTo(R + 12, -5);
+  ctx.lineTo(R + 12, 5);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(224,224,224,0.25)';
+  ctx.fill();
+  ctx.restore();
+
+  // held progress bar
+  const pw = Math.min(st.held / st.K, 1) * (W - 40);
+  ctx.fillStyle = '#2a2a4a';
+  ctx.fillRect(20, 14, W - 40, 8);
+  ctx.fillStyle = st.held >= st.K ? '#00ff88' : '#00c864';
+  ctx.fillRect(20, 14, pw, 8);
+}
+function normAngle(a) {
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
+}
+
+function loop(ts) {
+  const dt = Math.min((ts - last) / 1000, 0.05);
+  last = ts;
+  if (st && !st.over) {
+    update(dt);
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+// --- Overlay ---
+function showOverlay(html) {
+  document.getElementById('ov').classList.remove('hidden');
+  document.getElementById('panel').innerHTML = html;
+}
+function hideOverlay() {
+  document.getElementById('ov').classList.add('hidden');
+}
+
+// --- Rotation hum oscillator ---
+function startRotOsc() {
+  if (rotOsc) return;
+  const ac = audio();
+  rotOsc = ac.createOscillator();
+  const g = ac.createGain();
+  rotOsc.type = 'sine';
+  rotOsc.frequency.value = 200;
+  g.gain.value = 0;
+  rotOsc.connect(g).connect(ac.destination);
+  rotOsc.start();
+}
+
+// --- Start ---
+function init() {
+  resize();
+
+  showOverlay(`<h2>🧭 Инерциальный компас</h2>
+    <p>Ты видишь только <b>тень</b> стрелки — её проекцию на ось (cos θ).
+    Тап слева/справа — импульс. Удерживай истинный угол θ в секторе
+    (зелёная зона) столько секунд, сколько нужно.</p>
+    <p>На высоких уровнях сектор вращается, а тень иногда <b>исчезает</b>
+    (слепые зоны) — тогда ты слеп.</p>
+    <button id="go">Играть</button>`);
+  document.getElementById('go').onclick = () => {
+    audio();
+    hideOverlay();
+    startRotOsc();
+    startLevel(0);
+  };
+  requestAnimationFrame((ts) => { last = ts; loop(ts); });
+}
+init();
+</script>
+</body>
+</html>
