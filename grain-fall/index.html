@@ -1,0 +1,778 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Grain Fall — Зерновая пыль</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0a0e1a;
+    color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  #hud {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 10;
+    font-size: 15px;
+    pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-item .val { color: #7ec8ff; font-weight: 600; }
+  #level { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #goal .val { color: #ffd27e; }
+  #canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(6,9,16,0.88);
+    z-index: 20;
+    text-align: center;
+    padding: 20px;
+    transition: opacity 0.25s;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay h1 {
+    font-size: 30px;
+    margin-bottom: 14px;
+    color: #a8c8ff;
+    letter-spacing: 1px;
+  }
+  #overlay .sub {
+    font-size: 15px;
+    color: #8a96b0;
+    max-width: 340px;
+    line-height: 1.55;
+    margin-bottom: 26px;
+  }
+  #overlay .stat {
+    font-size: 18px;
+    color: #d0d8e8;
+    margin-bottom: 22px;
+    line-height: 1.7;
+  }
+  #overlay .stat b { color: #8ff0c8; font-size: 22px; }
+  #startBtn {
+    font-size: 18px;
+    padding: 14px 38px;
+    border: none;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #3a6fd8, #5a4fd8);
+    color: #fff;
+    cursor: pointer;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    transition: transform 0.1s;
+  }
+  #startBtn:active { transform: scale(0.96); }
+  #hint {
+    position: absolute;
+    bottom: 14px;
+    left: 0; right: 0;
+    text-align: center;
+    font-size: 13px;
+    color: #5a6480;
+    z-index: 5;
+    pointer-events: none;
+  }
+  #flash {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 34px;
+    font-weight: 700;
+    pointer-events: none;
+    z-index: 15;
+    opacity: 0;
+    transition: opacity 0.4s;
+  }
+  #flash.show { opacity: 1; }
+  #flash.good { color: #8ff0c8; }
+  #flash.bad { color: #ff7a7a; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div class="hud-item">Ур. <span class="val" id="level">1</span></div>
+    <div class="hud-item" id="goal">Цель <span class="val" id="goalVal">0/4</span></div>
+    <div class="hud-item">Score <span class="val" id="score">0</span></div>
+  </div>
+  <div id="hint">Свайп влево/вправо — наклонить плоскость. Чаша невидима — только тень.</div>
+  <div id="flash"></div>
+  <div id="overlay">
+    <h1>Grain Fall</h1>
+    <div class="sub">Свайпай влево/вправо, чтобы наклонить решётку и скатить зерно в <b style="color:#ffd27e">невидимую чашу</b>. Чаша видна только своей тенью-полосой и переезжает при каждом перекладе решётки. Зерно застревает в ямах — нужно сильнее наклонить.</div>
+    <div class="stat" id="ovStat"></div>
+    <button id="startBtn">Играть</button>
+  </div>
+</div>
+<script>
+(function() {
+  'use strict';
+  // ===== Canvas setup =====
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ===== Web Audio =====
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  }
+  function tone(freq, dur, type, gain, slideTo) {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(slideTo, 1), t + dur);
+    g.gain.setValueAtTime(gain || 0.2, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t); o.stop(t + dur);
+  }
+  function noiseBurst(dur, filterFreq, gain) {
+    if (!audioCtx) return;
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i/len);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const filt = audioCtx.createBiquadFilter();
+    filt.type = 'lowpass'; filt.frequency.value = filterFreq;
+    const g = audioCtx.createGain(); g.gain.value = gain || 0.15;
+    src.connect(filt); filt.connect(g); g.connect(audioCtx.destination);
+    src.start();
+  }
+  const sfx = {
+    swipe:   (imp) => { noiseBurst(0.1, 400, Math.min(0.12, 0.02 + imp * 0.01)); },
+    catch:   () => { tone(400, 0.15, 'sine', 0.35); setTimeout(()=>tone(200,0.05,'sine',0.15),30); },
+    stuck:   () => tone(300, 0.08, 'sine', 0.2),
+    relayout:() => { tone(100, 0.2, 'sawtooth', 0.18, 80); },
+    miss:    () => { noiseBurst(0.15, 500, 0.2); },
+    win:     () => { tone(523,0.12,'sine',0.3); setTimeout(()=>tone(659,0.12,'sine',0.3),110); setTimeout(()=>tone(784,0.2,'sine',0.35),220); },
+    lose:    () => { tone(150,0.5,'sawtooth',0.25,80); }
+  };
+
+  // ===== HUD / overlay =====
+  const elLevel = document.getElementById('level');
+  const elGoal  = document.getElementById('goalVal');
+  const elScore = document.getElementById('score');
+  const overlay = document.getElementById('overlay');
+  const ovStat  = document.getElementById('ovStat');
+  const startBtn= document.getElementById('startBtn');
+  const flash   = document.getElementById('flash');
+
+  function flashMsg(txt, cls) {
+    flash.textContent = txt;
+    flash.className = 'show ' + (cls||'');
+    clearTimeout(flash._t);
+    flash._t = setTimeout(()=>{ flash.className = ''; }, 900);
+  }
+
+  // ===== Constants =====
+  const G_GRAV = 500;       // px/s^2
+  const SEG_COUNT = 10;     // segments across screen
+  const MAX_TILT = 25 * Math.PI / 180;  // ±25°
+  const SWIPE_ACCEL = 4.0;  // rad/s^2 per swipe impulse (applied as velocity kick)
+  const SWIPE_VKICK = 1.2;  // rad/s velocity kick per swipe
+  const TILT_DAMP = 0.97;   // per frame damping on tilt velocity
+  const FRICTION_MU = 0.4;  // static friction coefficient (ratio of normal force)
+  const STICK_ANGLE = 15 * Math.PI / 180; // must exceed this to unstuck from pit
+  const PIT_DEPTH = 8;      // px — visual depth of pits
+  const CUP_RADIUS = 22;    // px
+  const GRAIN_RADIUS = 7;   // px
+
+  // ===== Game state =====
+  const G = {
+    running: false,
+    level: 1,
+    score: 0,
+    best: 0,
+    tilt: 0,        // current tilt angle (rad)
+    tiltV: 0,       // tilt velocity (rad/s)
+    grains: [],     // {x, y, vx, vy, alive, inCup, heavy, stuck, stuckT}
+    cup: { x: 0 },  // cup x position (y is at bottom)
+    segments: [],   // {x, tilt, isPit, pitDepth}
+    relayoutTimer: 0,
+    relayoutInterval: 10,
+    timeLeft: 60,
+    timerMax: 60,
+    caught: 0,
+    goal: 4,
+    lastTime: 0,
+    shake: 0
+  };
+
+  function levelParams(lv) {
+    let n, goal, relayoutT, cupMoves, pits, heavyGrain, timer;
+    if (lv <= 2)       { n=8;  goal=4; relayoutT=12; cupMoves=0; pits=1; heavyGrain=false; timer=75; }
+    else if (lv <= 4)  { n=10; goal=5; relayoutT=10; cupMoves=1; pits=1; heavyGrain=false; timer=70; }
+    else if (lv <= 6)  { n=12; goal=6; relayoutT=9;  cupMoves=2; pits=2; heavyGrain=false; timer=65; }
+    else               { n=16; goal=8; relayoutT=7;  cupMoves=3; pits=3; heavyGrain=true;  timer=60; }
+    return { n, goal, relayoutT, cupMoves, pits, heavyGrain, timer };
+  }
+
+  function initSegments() {
+    G.segments = [];
+    const segW = W / SEG_COUNT;
+    for (let i = 0; i < SEG_COUNT; i++) {
+      G.segments.push({
+        x: i * segW,
+        tilt: (Math.random() - 0.5) * 0.08,  // small random initial tilt
+        isPit: false,
+        pitDepth: 0
+      });
+    }
+  }
+
+  function placePits(count) {
+    // clear existing pits
+    for (const s of G.segments) { s.isPit = false; s.pitDepth = 0; }
+    const used = new Set();
+    for (let i = 0; i < count; i++) {
+      let idx;
+      do { idx = Math.floor(Math.random() * SEG_COUNT); } while (used.has(idx));
+      used.add(idx);
+      G.segments[idx].isPit = true;
+      G.segments[idx].pitDepth = PIT_DEPTH + Math.random() * 4;
+    }
+  }
+
+  function relayout() {
+    const p = levelParams(G.level);
+    // tilt 1-2 segments
+    const nSeg = 1 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < nSeg; i++) {
+      const idx = Math.floor(Math.random() * SEG_COUNT);
+      G.segments[idx].tilt = (Math.random() - 0.5) * 0.25;
+    }
+    // re-place pits
+    placePits(p.pits);
+    // move cup
+    if (p.cupMoves > 0) {
+      const shift = (Math.floor(Math.random() * p.cupMoves) + 1) * (W / SEG_COUNT) * (Math.random() < 0.5 ? -1 : 1);
+      G.cup.x = Math.max(CUP_RADIUS + 20, Math.min(W - CUP_RADIUS - 20, G.cup.x + shift));
+    }
+    G.relayoutTimer = G.relayoutInterval;
+    sfx.relayout();
+  }
+
+  function startLevel(lv) {
+    const p = levelParams(lv);
+    G.level = lv;
+    G.score = G.score; // keep score across levels
+    G.tilt = 0;
+    G.tiltV = 0;
+    G.grains = [];
+    G.caught = 0;
+    G.goal = p.goal;
+    G.timeLeft = p.timer;
+    G.timerMax = p.timer;
+    G.relayoutInterval = p.relayoutT;
+    G.relayoutTimer = p.relayoutT;
+    G.shake = 0;
+
+    initSegments();
+    placePits(p.pits);
+
+    // cup position
+    G.cup.x = W * 0.3 + Math.random() * W * 0.4;
+
+    // spawn grains at top
+    for (let i = 0; i < p.n; i++) {
+      G.grains.push({
+        x: 40 + Math.random() * (W - 80),
+        y: 60 + Math.random() * 40,
+        vx: 0, vy: 0,
+        alive: true,
+        inCup: false,
+        heavy: (p.heavyGrain && i === 0),
+        stuck: false,
+        stuckT: 0
+      });
+    }
+    elLevel.textContent = lv;
+    updateHUD();
+    G.running = true;
+    overlay.classList.add('hidden');
+    G.lastTime = performance.now();
+  }
+
+  function updateHUD() {
+    elGoal.textContent = G.caught + '/' + G.goal;
+    elScore.textContent = G.score;
+  }
+
+  // ===== Input (swipe) =====
+  let swipeStartX = null, swipeStartT = null;
+
+  function onSwipeStart(x) {
+    swipeStartX = x;
+    swipeStartT = performance.now();
+  }
+
+  function onSwipeEnd(x) {
+    if (swipeStartX === null || !G.running) return;
+    const dx = x - swipeStartX;
+    const dt = (performance.now() - swipeStartT) / 1000;
+    swipeStartX = null;
+    if (dt < 0.05) return; // too fast to be a swipe, ignore
+    const velocity = dx / dt; // px/s
+    const imp = Math.min(1, Math.abs(velocity) / 800); // normalize
+    // apply tilt velocity kick
+    const dir = Math.sign(dx);
+    G.tiltV += dir * SWIPE_VKICK * (0.5 + imp * 0.5);
+    sfx.swipe(imp);
+    G.shake = 3;
+  }
+
+  canvas.addEventListener('pointerdown', function(e) {
+    if (!G.running) return;
+    ensureAudio();
+    onSwipeStart(e.clientX);
+  }, { passive: true });
+
+  canvas.addEventListener('pointerup', function(e) {
+    onSwipeEnd(e.clientX);
+  }, { passive: true });
+
+  canvas.addEventListener('touchstart', function(e) {
+    e.preventDefault();
+    if (!G.running) return;
+    ensureAudio();
+    if (e.touches && e.touches.length) onSwipeStart(e.touches[0].clientX);
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', function(e) {
+    e.preventDefault();
+    if (e.changedTouches && e.changedTouches.length) {
+      onSwipeEnd(e.changedTouches[0].clientX);
+    }
+  }, { passive: false });
+
+  startBtn.addEventListener('click', function() {
+    ensureAudio();
+    G.score = 0;
+    G.best = Math.max(G.best, G.score);
+    startLevel(1);
+  });
+
+  // ===== Physics =====
+  function getSegAt(x) {
+    const idx = Math.max(0, Math.min(SEG_COUNT - 1, Math.floor(x / (W / SEG_COUNT))));
+    return G.segments[idx];
+  }
+
+  function surfaceY(x) {
+    // compute surface y at position x based on segment tilts + global tilt
+    const seg = getSegAt(x);
+    const segW = W / SEG_COUNT;
+    const localX = x - seg.x; // 0..segW
+    const baseY = H - 100; // surface baseline
+    // global tilt effect
+    const globalOffset = Math.tan(G.tilt) * (x - W/2);
+    // segment tilt effect (local)
+    const segOffset = Math.tan(seg.tilt) * (localX - segW/2);
+    // pit effect: if in pit, surface is lower
+    let pitDrop = 0;
+    if (seg.isPit) {
+      const pitCenter = seg.x + segW/2;
+      const distToCenter = Math.abs(x - pitCenter);
+      const pitHalfW = segW * 0.4;
+      if (distToCenter < pitHalfW) {
+        pitDrop = seg.pitDepth * Math.cos((distToCenter / pitHalfW) * Math.PI / 2);
+      }
+    }
+    return baseY + globalOffset + segOffset + pitDrop;
+  }
+
+  function surfaceSlope(x) {
+    // derivative of surfaceY w.r.t. x
+    const dx = 2;
+    return (surfaceY(x + dx) - surfaceY(x - dx)) / (2 * dx);
+  }
+
+  function step(dt) {
+    // timer
+    G.timeLeft -= dt;
+    if (G.timeLeft <= 0) {
+      return endLevel(false, 'Время вышло');
+    }
+
+    // relayout timer
+    G.relayoutTimer -= dt;
+    if (G.relayoutTimer <= 0) {
+      relayout();
+    }
+
+    // tilt physics
+    G.tiltV *= TILT_DAMP;
+    G.tilt += G.tiltV * dt;
+    G.tilt = Math.max(-MAX_TILT, Math.min(MAX_TILT, G.tilt));
+
+    // grains
+    let lostThisFrame = 0;
+    for (const g of G.grains) {
+      if (!g.alive) continue;
+
+      const slope = surfaceSlope(g.x);
+      const localAngle = Math.atan(slope);
+      const effAngle = G.tilt + localAngle;
+      const gMult = g.heavy ? 0.6 : 1.0; // heavy grain responds less
+
+      // check if stuck in pit
+      const seg = getSegAt(g.x);
+      const inPit = seg.isPit && Math.abs(effAngle) < STICK_ANGLE;
+
+      if (inPit && !g.stuck) {
+        g.stuck = true;
+        g.stuckT = 0;
+        sfx.stuck();
+      }
+      if (g.stuck) {
+        g.stuckT += dt;
+        if (Math.abs(effAngle) >= STICK_ANGLE) {
+          g.stuck = false;
+        }
+      }
+
+      if (g.stuck) {
+        // stationary
+        g.vx = 0; g.vy = 0;
+        // keep on surface
+        g.y = surfaceY(g.x) - GRAIN_RADIUS;
+        continue;
+      }
+
+      // acceleration along slope
+      const a = G_GRAV * Math.sin(effAngle) * gMult;
+      // friction
+      const normalForce = G_GRAV * Math.cos(effAngle);
+      const frictionA = FRICTION_MU * normalForce;
+      let netA = a;
+      if (Math.abs(a) < frictionA) {
+        netA = 0; // static friction holds
+      } else {
+        netA = a - Math.sign(a) * frictionA;
+      }
+
+      g.vx += netA * dt;
+      g.vx *= 0.98; // air resistance
+
+      g.x += g.vx * dt;
+
+      // keep on surface
+      const surfY = surfaceY(g.x);
+      g.y = surfY - GRAIN_RADIUS;
+
+      // check cup
+      const cupY = H - 55;
+      const cupX = G.cup.x;
+      const dx = g.x - cupX;
+      const dy = g.y - cupY;
+      if (dx*dx + dy*dy < CUP_RADIUS * CUP_RADIUS) {
+        g.alive = false;
+        g.inCup = true;
+        G.caught++;
+        // score: +100 for catch, +25 bonus if never stuck
+        G.score += g.stuck ? 100 : 125;
+        sfx.catch();
+        updateHUD();
+        continue;
+      }
+
+      // check off-screen (lost)
+      if (g.x < -20 || g.x > W + 20) {
+        g.alive = false;
+        g.inCup = false;
+        lostThisFrame++;
+        G.score = Math.max(0, G.score - 10);
+        updateHUD();
+      }
+    }
+    if (lostThisFrame > 0) sfx.miss();
+
+    // check win
+    if (G.caught >= G.goal) {
+      const bonus = Math.max(0, Math.floor(G.timeLeft)) * 5;
+      G.score += bonus;
+      G.best = Math.max(G.best, G.score);
+      return endLevel(true);
+    }
+  }
+
+  function endLevel(won, reason) {
+    G.running = false;
+    if (won) {
+      sfx.win();
+      flashMsg('Уровень пройден!', 'good');
+      setTimeout(()=> showOverlay(true), 600);
+    } else {
+      sfx.lose();
+      flashMsg(reason || 'Поражение', 'bad');
+      G.shake = 10;
+      setTimeout(()=> showOverlay(false, reason), 700);
+    }
+  }
+
+  function showOverlay(won, reason) {
+    overlay.classList.remove('hidden');
+    startBtn.textContent = won ? 'Следующий уровень' : 'Заново';
+    if (won) {
+      ovStat.innerHTML = 'Уровень <b>' + G.level + '</b> пройден<br>Собрано: <b>' + G.caught + '</b>/<b>' + G.goal + '</b><br>Score: <b>' + G.score + '</b>';
+      startBtn.onclick = function(){ ensureAudio(); startLevel(G.level + 1); };
+    } else {
+      ovStat.innerHTML = 'Уровень <b>' + G.level + '</b><br>' + (reason||'') + '<br>Собрано: <b>' + G.caught + '</b>/<b>' + G.goal + '</b><br>Score: <b>' + G.score + '</b><br>Рекорд: <b>' + G.best + '</b>';
+      startBtn.onclick = function(){ ensureAudio(); G.score = 0; startLevel(1); };
+    }
+  }
+
+  // ===== Render =====
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // bg gradient
+    const bg = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, Math.max(W,H)*0.7);
+    bg.addColorStop(0, '#0e1428');
+    bg.addColorStop(1, '#070a14');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    if (G.shake > 0.2) {
+      ctx.translate((Math.random()-0.5)*G.shake, (Math.random()-0.5)*G.shake);
+      G.shake *= 0.86;
+    }
+
+    // draw surface (grid of segments)
+    const surfBaseY = H - 100;
+    ctx.beginPath();
+    let firstX = 0;
+    for (let x = 0; x <= W; x += 4) {
+      const y = surfaceY(x);
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = 'rgba(120,160,220,0.6)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // fill under surface
+    ctx.lineTo(W, H);
+    ctx.lineTo(0, H);
+    ctx.closePath();
+    const surfGrad = ctx.createLinearGradient(0, surfBaseY - 30, 0, H);
+    surfGrad.addColorStop(0, 'rgba(40,60,100,0.3)');
+    surfGrad.addColorStop(1, 'rgba(20,30,50,0.1)');
+    ctx.fillStyle = surfGrad;
+    ctx.fill();
+
+    // draw pits (darker)
+    for (const s of G.segments) {
+      if (!s.isPit) continue;
+      const segW = W / SEG_COUNT;
+      const pitCx = s.x + segW/2;
+      const pitHalfW = segW * 0.4;
+      ctx.beginPath();
+      for (let x = pitCx - pitHalfW; x <= pitCx + pitHalfW; x += 3) {
+        const y = surfaceY(x);
+        if (x === pitCx - pitHalfW) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = 'rgba(255,180,80,0.5)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // pit label
+      ctx.fillStyle = 'rgba(255,180,80,0.4)';
+      ctx.font = '10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('▼', pitCx, surfaceY(pitCx) + 12);
+    }
+
+    // segment boundaries
+    const segW = W / SEG_COUNT;
+    for (let i = 1; i < SEG_COUNT; i++) {
+      const bx = i * segW;
+      ctx.beginPath();
+      ctx.moveTo(bx, surfaceY(bx));
+      ctx.lineTo(bx, surfaceY(bx) + 8);
+      ctx.strokeStyle = 'rgba(120,160,220,0.25)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // cup shadow (invisible cup — only shadow band visible)
+    const cupY = H - 55;
+    const shadowW = CUP_RADIUS * 2.5;
+    const shadowGrad = ctx.createRadialGradient(G.cup.x, cupY, 0, G.cup.x, cupY, shadowW);
+    shadowGrad.addColorStop(0, 'rgba(255,210,100,0.35)');
+    shadowGrad.addColorStop(0.5, 'rgba(255,210,100,0.15)');
+    shadowGrad.addColorStop(1, 'rgba(255,210,100,0)');
+    ctx.fillStyle = shadowGrad;
+    ctx.beginPath();
+    ctx.ellipse(G.cup.x, cupY, shadowW, CUP_RADIUS * 0.6, 0, 0, Math.PI*2);
+    ctx.fill();
+    // subtle shadow line on surface
+    ctx.beginPath();
+    ctx.moveTo(G.cup.x - CUP_RADIUS, surfaceY(G.cup.x));
+    ctx.lineTo(G.cup.x + CUP_RADIUS, surfaceY(G.cup.x));
+    ctx.strokeStyle = 'rgba(255,210,100,0.5)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // grains
+    for (const g of G.grains) {
+      if (!g.alive) continue;
+      const spd = Math.abs(g.vx);
+      const hue = g.heavy ? 30 : 45;
+      const light = g.stuck ? 45 : 55 + Math.min(20, spd * 0.1);
+      ctx.fillStyle = 'hsl(' + hue + ', 75%, ' + light + '%)';
+      if (g.stuck) {
+        // stuck indicator
+        ctx.strokeStyle = 'rgba(255,180,80,0.7)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(g.x, g.y, GRAIN_RADIUS + 3, 0, Math.PI*2);
+        ctx.stroke();
+      }
+      ctx.shadowColor = 'hsl(' + hue + ', 75%, 40%)';
+      ctx.shadowBlur = g.heavy ? 10 : 5;
+      ctx.beginPath();
+      ctx.arc(g.x, g.y, g.heavy ? GRAIN_RADIUS * 1.3 : GRAIN_RADIUS, 0, Math.PI*2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      if (g.heavy) {
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.font = '8px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('T', g.x, g.y + 3);
+      }
+    }
+
+    // tilt indicator (small arrow showing current tilt)
+    const indX = W / 2, indY = 40;
+    ctx.save();
+    ctx.translate(indX, indY);
+    ctx.rotate(G.tilt);
+    ctx.strokeStyle = 'rgba(120,200,255,0.7)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-20, 0);
+    ctx.lineTo(20, 0);
+    ctx.stroke();
+    // arrowhead
+    ctx.beginPath();
+    ctx.moveTo(20, 0);
+    ctx.lineTo(14, -5);
+    ctx.lineTo(14, 5);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(120,200,255,0.7)';
+    ctx.fill();
+    ctx.restore();
+    // tilt label
+    ctx.fillStyle = 'rgba(120,200,255,0.6)';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'center';
+    const tiltDeg = Math.round(G.tilt * 180 / Math.PI);
+    ctx.fillText('θ ' + tiltDeg + '°', indX, indY + 18);
+
+    ctx.restore();
+
+    // timer bar
+    if (G.timeLeft !== null && G.timerMax) {
+      const frac = Math.max(0, G.timeLeft / G.timerMax);
+      const barW = Math.min(W - 40, 300);
+      const bx = (W - barW) / 2, by = H - 28;
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      roundRect(bx, by, barW, 8, 4); ctx.fill();
+      ctx.fillStyle = frac > 0.3 ? 'rgba(120,200,255,0.8)' : 'rgba(255,120,120,0.85)';
+      roundRect(bx, by, barW * frac, 8, 4); ctx.fill();
+    }
+  }
+
+  function loop(now) {
+    if (G.running) {
+      let dt = (now - G.lastTime) / 1000;
+      G.lastTime = now;
+      if (dt > 0.05) dt = 0.05;
+      step(dt);
+    } else {
+      G.lastTime = now;
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // initial overlay
+  ovStat.innerHTML = 'Свайпай, чтобы наклонить плоскость<br>Собери зерно в невидимую чашу ✦';
+})();
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
