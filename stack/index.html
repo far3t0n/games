@@ -48,6 +48,7 @@ let running = false;
 let animId = null;
 let current = null; // {el, x, dir, speed, baseX}
 let speed = 2.2;
+let currentBottom = 40; // current stack height
 
 function measure() {
   W = board.clientWidth;
@@ -80,6 +81,7 @@ function start() {
   running = true;
   startBtn.textContent = 'Ещё раз';
   statusEl.textContent = 'Тапни, чтобы сдвинуть блок';
+  currentBottom = 40;
   updateScore();
   // base
   addBlock((W - BW) / 2, BW, 'top');
@@ -89,7 +91,7 @@ function start() {
 function spawn() {
   if (current) current.el.remove();
   const w = Math.max(30, BW - score * 3);
-  const el = addBlock(0, w, 'top');
+  const el = addBlock(0, w, 'top', currentBottom + BH);
   current = { el, x: 0, dir: 1, speed, w, range: W };
   loop();
 }
@@ -127,6 +129,10 @@ function place() {
   const newX = Math.max(c.x, bx);
   c.el.style.left = newX + 'px';
   c.el.style.width = newW + 'px';
+  // Stack on top of the block below
+  const belowBottom = parseFloat(below.style.bottom);
+  c.el.style.bottom = (belowBottom + BH) + 'px';
+  currentBottom = belowBottom + BH;
   c.el.classList.remove('top');
   below.classList.remove('top');
   // drop the overhanging part
