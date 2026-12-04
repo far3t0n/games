@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Фазовый шторм</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0a0f;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #e0e0e0;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px;
+  pointer-events: none;
+  z-index: 10;
+}
+#hud span {
+  background: rgba(10,10,15,0.7);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+#score { color: #4fc3f7; }
+#level { color: #a5d6a7; }
+#rounds { color: #ffab91; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  background: rgba(10,10,15,0.85);
+  z-index: 20;
+  pointer-events: none;
+  transition: opacity 0.3s;
+}
+#overlay.hidden { opacity: 0; }
+#overlay h1 {
+  font-size: 26px;
+  color: #4fc3f7;
+  margin-bottom: 12px;
+  letter-spacing: 2px;
+}
+#overlay p {
+  font-size: 14px;
+  color: #aaa;
+  margin-bottom: 20px;
+  text-align: center;
+  padding: 0 20px;
+  line-height: 1.5;
+}
+#overlay .final {
+  font-size: 20px;
+  color: #ffab91;
+  margin-bottom: 20px;
+}
+#overlay button {
+  background: #4fc3f7;
+  color: #0a0a0f;
+  border: none;
+  padding: 12px 32px;
+  font-size: 16px;
+  font-family: monospace;
+  border-radius: 6px;
+  cursor: pointer;
+  letter-spacing: 1px;
+}
+#overlay button:active { background: #81d4fa; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="score">SCORE: 0</span>
+  <span id="level">УР: 1</span>
+  <span id="rounds">РАУНД: 1/5</span>
+</div>
+<div id="overlay">
+  <h1>ФАЗОВЫЙ ШТОРМ</h1>
+  <p>Одна волна — сумма нескольких синусоид.<br>
+     Тапни по «полосе» внизу, чтобы выдернуть компонент.<br>
+     Остаток должен сжаться (&lt;15% амплитуды).</p>
+  <button id="startBtn">СТАРТ</button>
+</div>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ── Audio ──
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep(freq, dur, gain, type) {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.value = freq;
+  g.gain.value = gain || 0.05;
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + dur);
+}
+function arpeggio(freqs) {
+  freqs.forEach((f, i) => setTimeout(() => beep(f, 0.15, 0.06), i * 80));
+}
+function noiseBurst(dur) {
+  if (!audioCtx) return;
+  const bufSize = audioCtx.sampleRate * dur;
+  const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+  const src = audioCtx.createBufferSource();
+  const g = audioCtx.createGain();
+  src.buffer = buf;
+  g.gain.value = 0.1;
+  src.connect(g).connect(audioCtx.destination);
+  src.start();
+}
+
+// ── Game state ──
+const S = {
+  running: false,
+  score: 0,
+  level: 1,
+  round: 1,
+  components: [],
+  activeCount: 0,
+  roundTargets: 1,
+  roundNeeded: 1,
+  roundFound: 0,
+  selected: null,
+  residualMax: 0,
+  time: 0,
+  lastFrame: 0,
+};
+
+// ── Level config ──
+function levelConfig(lv) {
+  const n = Math.min(4 + Math.floor((lv - 1) * 0.8), 8);
+  const targets = lv <= 2 ? 1 : (lv <= 4 ? 2 : 3);
+  const freqSpread = 1.0 + (lv - 1) * 0.04; // how close frequencies get
+  const drift = lv >= 5 ? (lv - 4) * 0.005 : 0; // %/s frequency drift
+  const ghostAmp = lv >= 7 ? 0.05 : 0; // ghost component amplitude fraction
+  return { n, targets, freqSpread, drift, ghostAmp };
+}
+
+function makeComponents(lv) {
+  const cfg = levelConfig(lv);
+  const coms = [];
+  const baseFreqs = [];
+  // Spread base frequencies
+  const fMin = 0.5, fMax = 3.0;
+  for (let i = 0; i < cfg.n; i++) {
+    // Distribute with some randomness
+    const t = (i + 0.5) / cfg.n;
+    const f = fMin + (fMax - fMin) * t + (Math.random() - 0.5) * 0.3;
+    baseFreqs.push(Math.max(0.3, f));
+  }
+  // Pick target indices
+  const indices = [];
+  const shuffled = [...Array(cfg.n).keys()].sort(() => Math.random() - 0.5);
+  for (let i = 0; i < cfg.targets; i++) indices.push(shuffled[i]);
+
+  for (let i = 0; i < cfg.n; i++) {
+    const isTarget = indices.includes(i);
+    let amp;
+    if (isTarget) {
+      amp = 0.5 + Math.random() * 0.5; // 0.5-1.0
+    } else if (cfg.ghostAmp > 0 && i === indices[cfg.targets]) {
+      amp = cfg.ghostAmp; // ghost
+    } else {
+      amp = 0.15 + Math.random() * 0.3; // noise 0.15-0.45
+    }
+    coms.push({
+      id: i,
+      f: baseFreqs[i],
+      f0: baseFreqs[i],
+      phase: Math.random() * Math.PI * 2,
+      amp: amp,
+      isTarget: isTarget,
+      selected: false,
+      hue: (i * 360 / cfg.n) % 360,
+    });
+  }
+  return { coms, cfg };
+}
+
+function startGame() {
+  S.running = true;
+  S.score = 0;
+  S.level = 1;
+  S.round = 1;
+  startRound();
+  document.getElementById('overlay').classList.add('hidden');
+  S.lastFrame = performance.now();
+  requestAnimationFrame(loop);
+}
+
+function startRound() {
+  const { coms, cfg } = makeComponents(S.level);
+  S.components = coms;
+  S.cfg = cfg;
+  S.roundFound = 0;
+  S.roundNeeded = cfg.targets;
+  S.selected = null;
+  S.residualMax = computeResidualMax();
+  updateHUD();
+}
+
+function computeSum(t) {
+  let sum = 0;
+  for (const c of S.components) {
+    if (!c.selected) {
+      sum += c.amp * Math.sin(c.f * t + c.phase);
+    }
+  }
+  return sum;
+}
+
+function computeResidualMax() {
+  let max = 0;
+  for (let i = 0; i < 200; i++) {
+    const t = i / 200 * 4; // sample 4 seconds
+    const v = computeSum(t);
+    if (Math.abs(v) > max) max = Math.abs(v);
+  }
+  return max;
+}
+
+function updateHUD() {
+  document.getElementById('score').textContent = 'SCORE: ' + S.score;
+  document.getElementById('level').textContent = 'УР: ' + S.level;
+  document.getElementById('rounds').textContent = 'РАУНД: ' + S.round + '/5';
+}
+
+function tapAt(x, y) {
+  if (!S.running) return;
+  // Check if tap is on a component strip (bottom area)
+  const stripY = H - 90;
+  if (y > stripY) {
+    const stripW = W / S.components.length;
+    const idx = Math.floor(x / stripW);
+    if (idx >= 0 && idx < S.components.length) {
+      const c = S.components[idx];
+      if (c.selected) return;
+      c.selected = true;
+      S.selected = c;
+      S.residualMax = computeResidualMax();
+
+      // Check if this was a correct pick
+      if (c.isTarget) {
+        S.roundFound++;
+        S.score += 100;
+        beep(800, 0.2, 0.06);
+        // Check round completion
+        if (S.roundFound >= S.roundNeeded) {
+          // Check residual compression
+          const threshold = 0.15; // 15% of original
+          const origMax = computeOriginalMax();
+          if (S.residualMax < origMax * threshold) {
+            // Round passed
+            arpeggio([400, 550, 700]);
+            S.round++;
+            if (S.round > 5) {
+              levelUp();
+            } else {
+              startRound();
+            }
+          } else {
+            // Residual didn't compress enough — partial credit
+            S.score += 50;
+            beep(600, 0.15, 0.05);
+            S.round++;
+            if (S.round > 5) {
+              levelUp();
+            } else {
+              startRound();
+            }
+          }
+        }
+      } else {
+        // Wrong pick
+        S.score = Math.max(0, S.score - 40);
+        beep(200, 0.15, 0.05, 'sawtooth');
+        beep(211, 0.15, 0.05, 'sawtooth');
+        // Component returns after 1s
+        setTimeout(() => {
+          c.selected = false;
+          S.residualMax = computeResidualMax();
+        }, 1000);
+      }
+      updateHUD();
+    }
+  }
+}
+
+function computeOriginalMax() {
+  let max = 0;
+  for (let i = 0; i < 200; i++) {
+    const t = i / 200 * 4;
+    let sum = 0;
+    for (const c of S.components) {
+      sum += c.amp * Math.sin(c.f * t + c.phase);
+    }
+    if (Math.abs(sum) > max) max = Math.abs(sum);
+  }
+  return max;
+}
+
+function levelUp() {
+  S.level++;
+  S.round = 1;
+  if (S.level > 8) {
+    // Game complete
+    gameComplete();
+    return;
+  }
+  beep(1000, 0.3, 0.08);
+  startRound();
+}
+
+function gameComplete() {
+  S.running = false;
+  const ov = document.getElementById('overlay');
+  ov.innerHTML = '<h1>ПОБЕДА!</h1><p class="final">SCORE: ' + S.score + '</p><button onclick="startGame()">ЕЩЁ</button>';
+  ov.classList.remove('hidden');
+}
+
+function gameOver() {
+  S.running = false;
+  const ov = document.getElementById('overlay');
+  ov.innerHTML = '<h1>GAME OVER</h1><p class="final">SCORE: ' + S.score + '</p><button onclick="startGame()">ЕЩЁ</button>';
+  ov.classList.remove('hidden');
+  noiseBurst(0.3);
+}
+
+// ── Drawing ──
+function drawWave(t) {
+  // Main wave
+  ctx.strokeStyle = '#4fc3f7';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  const waveH = H * 0.35;
+  const midY = H * 0.3;
+  const amp = computeOriginalMax();
+  for (let i = 0; i <= W; i++) {
+    const tt = t + i / W * 4;
+    const v = computeSum(tt);
+    const y = midY - (v / amp) * waveH;
+    if (i === 0) ctx.moveTo(i, y);
+    else ctx.lineTo(i, y);
+  }
+  ctx.stroke();
+
+  // Residual indicator
+  if (S.selected) {
+    const origMax = computeOriginalMax();
+    const ratio = S.residualMax / (origMax || 1);
+    const color = ratio < 0.15 ? '#a5d6a7' : (ratio < 0.3 ? '#ffd54f' : '#ffab91');
+    ctx.fillStyle = color;
+    ctx.font = '14px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('ОСТАТОК: ' + (ratio * 100).toFixed(0) + '%', W / 2, H * 0.52);
+  }
+}
+
+function drawStrips() {
+  const stripY = H - 90;
+  const stripW = W / S.components.length;
+
+  for (let i = 0; i < S.components.length; i++) {
+    const c = S.components[i];
+    const x = i * stripW;
+
+    // Strip background
+    ctx.fillStyle = c.selected ? 'rgba(10,10,15,0.9)' : 'rgba(30,30,50,0.8)';
+    ctx.fillRect(x + 2, stripY, stripW - 4, 80);
+
+    // Mini waveform preview
+    ctx.strokeStyle = c.selected ? '#333' : 'hsl(' + c.hue + ',70%,60%)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let px = 0; px < stripW - 8; px++) {
+      const tt = (px / (stripW - 8)) * 2;
+      const v = c.amp * Math.sin(c.f * tt + c.phase);
+      const y = stripY + 40 - v * 25;
+      if (px === 0) ctx.moveTo(x + 4 + px, y);
+      else ctx.lineTo(x + 4 + px, y);
+    }
+    ctx.stroke();
+
+    // Label
+    ctx.fillStyle = c.selected ? '#555' : '#8a8f9c';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('f:' + c.f.toFixed(1), x + stripW / 2, stripY + 75);
+  }
+}
+
+function loop(now) {
+  if (!S.running) return;
+  const dt = Math.min((now - S.lastFrame) / 1000, 0.05);
+  S.lastFrame = now;
+  S.time += dt;
+
+  // Frequency drift
+  if (S.cfg.drift > 0) {
+    for (const c of S.components) {
+      c.f = c.f0 * (1 + S.cfg.drift * Math.sin(S.time * 0.3 + c.id));
+    }
+  }
+
+  ctx.fillStyle = '#0a0a0f';
+  ctx.fillRect(0, 0, W, H);
+
+  drawWave(S.time);
+  drawStrips();
+
+  requestAnimationFrame(loop);
+}
+
+// ── Input ──
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  initAudio();
+  const t = e.touches[0];
+  tapAt(t.clientX, t.clientY);
+}, { passive: false });
+
+canvas.addEventListener('mousedown', (e) => {
+  initAudio();
+  tapAt(e.clientX, e.clientY);
+});
+
+document.getElementById('startBtn').addEventListener('click', () => {
+  initAudio();
+  startGame();
+});
+
+// Expose for overlay button
+window.startGame = startGame;
+</script>
+</body>
+</html>
