@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🛡️ Dodger</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛡️</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#score { text-align:center; font-size:18px; color:var(--acc); margin-bottom:8px; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:var(--fg); }
+canvas { display:block; width:100%; border-radius:8px; background:#0f0f1a; touch-action:none; }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+#best { text-align:center; font-size:12px; color:#888; margin-top:6px; }
+</style>
+</head>
+<body>
+<h1>🛡️ Dodger</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="status">Тапни по полю — влево/вправо, уклоняйся!</div>
+    <canvas id="canvas" width="360" height="500"></canvas>
+    <button class="btn" id="start">Старт</button>
+    <div id="best"></div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const bestEl = document.getElementById('best');
+
+const W = canvas.width;
+const H = canvas.height;
+const BALL_R = 14;
+const BLOCK_W = 30;
+const BLOCK_H = 30;
+
+let running = false;
+let score = 0;
+let best = parseInt(localStorage.getItem('dodger_best') || '0');
+bestEl.textContent = 'Рекорд: ' + best;
+
+let ballX = W / 2;
+let blocks = [];
+let spawnTimer = 0;
+let spawnInterval = 60; // frames
+let speed = 2;
+let frame = 0;
+let animId = null;
+
+function drawBall() {
+    ctx.beginPath();
+    ctx.arc(ballX, H - 40, BALL_R, 0, Math.PI * 2);
+    ctx.fillStyle = '#00ff88';
+    ctx.fill();
+    // glow
+    ctx.beginPath();
+    ctx.arc(ballX, H - 40, BALL_R + 4, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,255,136,0.3)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+}
+
+function drawBlocks() {
+    for (const b of blocks) {
+        ctx.fillStyle = '#ff4466';
+        ctx.fillRect(b.x, b.y, BLOCK_W, BLOCK_H);
+        ctx.strokeStyle = '#ff88aa';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(b.x, b.y, BLOCK_W, BLOCK_H);
+    }
+}
+
+function spawnBlock() {
+    const x = Math.random() * (W - BLOCK_W);
+    blocks.push({ x, y: -BLOCK_H });
+}
+
+function update() {
+    frame++;
+    spawnTimer++;
+
+    // Spawn blocks
+    if (spawnTimer >= spawnInterval) {
+        spawnBlock();
+        spawnTimer = 0;
+        // Increase difficulty
+        if (spawnInterval > 20) spawnInterval--;
+        if (speed < 6) speed += 0.02;
+    }
+
+    // Move blocks
+    for (const b of blocks) {
+        b.y += speed;
+    }
+    // Remove off-screen
+    blocks = blocks.filter(b => b.y < H + BLOCK_H);
+
+    // Score: 1 point per frame survived
+    score++;
+    scoreEl.textContent = score;
+
+    // Collision
+    const ballY = H - 40;
+    for (const b of blocks) {
+        const bx = b.x, by = b.y;
+        const cx = ballX, cy = ballY;
+        // Circle vs rect
+        const closestX = Math.max(bx, Math.min(cx, bx + BLOCK_W));
+        const closestY = Math.max(by, Math.min(cy, by + BLOCK_H));
+        const dx = cx - closestX;
+        const dy = cy - closestY;
+        if (dx * dx + dy * dy < BALL_R * BALL_R) {
+            gameOver();
+            return;
+        }
+    }
+
+    // Draw
+    ctx.clearRect(0, 0, W, H);
+    drawBlocks();
+    drawBall();
+
+    animId = requestAnimationFrame(update);
+}
+
+function gameOver() {
+    running = false;
+    if (animId) cancelAnimationFrame(animId);
+    statusEl.textContent = '💥 Crash! Счёт: ' + score;
+    startBtn.textContent = 'Заново';
+    if (score > best) {
+        best = score;
+        localStorage.setItem('dodger_best', best);
+        bestEl.textContent = '🏆 Новый рекорд: ' + best;
+    } else {
+        bestEl.textContent = 'Рекорд: ' + best;
+    }
+}
+
+function start() {
+    score = 0;
+    blocks = [];
+    ballX = W / 2;
+    spawnTimer = 0;
+    spawnInterval = 60;
+    speed = 2;
+    frame = 0;
+    running = true;
+    statusEl.textContent = 'Уклоняйся!';
+    scoreEl.textContent = '0';
+    startBtn.textContent = 'Пауза';
+    if (animId) cancelAnimationFrame(animId);
+    animId = requestAnimationFrame(update);
+}
+
+function pause() {
+    if (!running) return;
+    running = false;
+    if (animId) cancelAnimationFrame(animId);
+    statusEl.textContent = '⏸️ Пауза. Тапни Старт.';
+    startBtn.textContent = 'Продолжить';
+}
+
+startBtn.addEventListener('click', () => {
+    if (running) pause();
+    else start();
+});
+
+// Touch / mouse controls — move ball to pointer x
+function moveBall(clientX) {
+    if (!running) return;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = W / rect.width;
+    const x = (clientX - rect.left) * scaleX;
+    ballX = Math.max(BALL_R, Math.min(W - BALL_R, x));
+}
+
+canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    const t = e.touches[0];
+    moveBall(t.clientX);
+}, { passive: false });
+
+canvas.addEventListener('mousemove', (e) => {
+    moveBall(e.clientX);
+});
+
+canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    const t = e.touches[0];
+    moveBall(t.clientX);
+}, { passive: false });
+
+// Keyboard
+document.addEventListener('keydown', (e) => {
+    if (!running) return;
+    if (e.key === 'ArrowLeft' || e.key === 'a') {
+        ballX = Math.max(BALL_R, ballX - 20);
+    }
+    if (e.key === 'ArrowRight' || e.key === 'd') {
+        ballX = Math.min(W - BALL_R, ballX + 20);
+    }
+});
+</script>
+</body>
+</html>
