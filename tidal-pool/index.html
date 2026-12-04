@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>🌊 Приливный бассейн — tidal pool</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌊</text></svg>">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: #060a14; color: #dfe8f5;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; }
+  #top {
+    width: 100%; max-width: 520px; padding: 8px 12px 4px;
+    display: flex; justify-content: space-between; align-items: baseline;
+  }
+  #title { font-size: 15px; font-weight: 700; color: #57c7ff; letter-spacing: .5px; }
+  #score { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; color: #eaf6ff; }
+  #level { font-size: 12px; color: #6b7f9e; }
+  canvas { display: block; width: 100%; max-width: 520px; flex: 1; min-height: 0; touch-action: none; }
+  #hint { font-size: 11px; color: #55677f; padding: 4px 0 8px; text-align: center; }
+  #ov {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(4,8,16,.82); backdrop-filter: blur(3px); z-index: 10;
+  }
+  #ov .box {
+    background: #0d1626; border: 1px solid #24405f; border-radius: 14px;
+    padding: 26px 30px; text-align: center; max-width: 340px;
+  }
+  #ov h2 { font-size: 20px; color: #57c7ff; margin-bottom: 10px; }
+  #ov p { font-size: 14px; color: #9fb2cc; line-height: 1.5; margin-bottom: 16px; }
+  #ov button {
+    background: #1c8fe0; color: #fff; border: 0; border-radius: 9px;
+    font-size: 16px; font-weight: 700; padding: 12px 28px; cursor: pointer;
+  }
+  #ov button:active { transform: scale(.97); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="top">
+    <div id="title">🌊 Приливный бассейн</div>
+    <div id="level">ур. 1</div>
+    <div id="score">0</div>
+  </div>
+  <canvas id="cv"></canvas>
+  <div id="hint">Тап = толчок · Держи ⭐-частицы в голубой зоне</div>
+</div>
+<div id="ov"><div class="box">
+  <h2 id="ovTitle"></h2>
+  <p id="ovStat"></p>
+  <button id="ovBtn">Играть</button>
+</div></div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const scoreEl = document.getElementById('score'), levelEl = document.getElementById('level');
+const ov = document.getElementById('ov'), ovTitle = document.getElementById('ovTitle'),
+      ovStat = document.getElementById('ovStat'), ovBtn = document.getElementById('ovBtn');
+
+// ---------- audio (Web Audio API) ----------
+let ac = null;
+const A = () => ac || (ac = new (window.AudioContext || window.webkitAudioContext)());
+function tone(f, dur, type, gain, slideTo) {
+  try {
+    const a = A(), t = a.currentTime;
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(gain || .1, t);
+    g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(t); o.stop(t + dur + .02);
+  } catch (e) {}
+}
+const sfx = {
+  tap:    () => tone(800, .06, 'square', .08),
+  inZone: () => tone(1000, .04, 'sine', .05),
+  outZone:() => tone(300, .1, 'sine', .07),
+  fail:   () => tone(200, .3, 'sawtooth', .1, 100),
+  win:    () => [500,700,900,1200].forEach((f,i) => setTimeout(() => tone(f, .12, 'triangle', .1), i*70)),
+  tideUp: () => tone(200, .5, 'sine', .04, 400),
+  tideDn: () => tone(400, .5, 'sine', .04, 200),
+};
+
+// ---------- sizing ----------
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const r = cv.getBoundingClientRect();
+  W = Math.max(200, r.width); H = Math.max(200, r.height);
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+// ---------- game state ----------
+const G = {
+  running: false, level: 1, score: 0, best: 0, timeLeft: 0,
+  parts: [], targets: [], zone: null,
+  tidePhase: 0, tidePeriod: 16, tideAmp: .25,
+  lastTideDir: 0, failCount: 0, inZoneFlags: [],
+};
+try { G.best = parseInt(localStorage.getItem('tidal-best') || '0', 10) || 0; } catch (e) {}
+
+function cfg(lv) {
+  return {
+    n: Math.min(30, 14 + lv * 2),
+    targets: Math.min(5, 3 + Math.floor((lv - 1) / 3)),
+    zoneFrac: Math.max(.2, .3 - (lv - 1) * .015),
+    period: Math.max(8, 20 - lv * 1.2),
+    amp: Math.min(.6, .2 + (lv - 1) * .06),
+    time: Math.max(30, 60 - lv * 3),
+    decoys: lv >= 4 ? Math.min(4, lv - 3) : 0,
+  };
+}
+
+function spawn() {
+  const c = cfg(G.level);
+  G.tidePeriod = c.period; G.tideAmp = c.amp;
+  G.zone = { top: H * (0.5 - c.zoneFrac / 2), bot: H * (0.5 + c.zoneFrac / 2) };
+  G.timeLeft = c.time; G.tidePhase = Math.random() * Math.PI * 2;
+  G.failCount = 0;
+  // particles: density 0.55 (sinks in water) .. 1.6 (floats)
+  const parts = [];
+  for (let i = 0; i < c.n; i++) {
+    const r = Math.random();
+    // cluster densities: heavy ~0.5-0.75, medium ~0.95-1.15, light ~1.3-1.6
+    let dens = r < .35 ? .5 + Math.random() * .25
+            : r < .7 ?  .95 + Math.random() * .2
+            : 1.3 + Math.random() * .3;
+    parts.push({
+      x: 30 + Math.random() * (W - 60),
+      y: 30 + Math.random() * (H - 60),
+      vx: 0, vy: 0,
+      r: 7 + Math.random() * 4,
+      dens,
+      target: false, decoy: false,
+      hue: 200 + Math.random() * 40,
+    });
+  }
+  // mark targets (mix of densities, not the easiest ones)
+  const idx = parts.map((_, i) => i).sort(() => Math.random() - .5);
+  for (let i = 0; i < c.targets; i++) parts[idx[i]].target = true;
+  for (let i = c.targets; i < c.targets + c.decoys; i++) parts[idx[i]].decoy = true;
+  G.parts = parts;
+  G.inZoneFlags = parts.map(() => false);
+}
+
+// physics: gravity + buoyancy (water level) + drag
+function waterAt(y) { return y > waterLevel() ? 1 : 0; }
+function waterLevel() {
+  // sine tide: mid level oscillates
+  const mid = H * .5, amp = H * G.tideAmp;
+  return mid - Math.sin(G.tidePhase) * amp;
+}
+
+function step(dt) {
+  G.tidePhase += dt * (Math.PI * 2 / G.tidePeriod);
+  const s = Math.sin(G.tidePhase), dir = s > (Math.sin(G.tidePhase - dt * 2) ? 1 : -1);
+  // tide sound on zero-crossings
+  if (dir > 0 && G.lastTideDir < 0) sfx.tideUp();
+  if (dir < 0 && G.lastTideDir > 0) sfx.tideDn();
+  G.lastTideDir = dir;
+
+  const wl = waterLevel(), g = 260;
+  let zonePts = 0;
+  for (let i = 0; i < G.parts.length; i++) {
+    const p = G.parts[i];
+    const inWater = p.y > wl;
+    // gravity, buoyancy when submerged
+    let ay = g;
+    if (inWater) ay -= g * p.dens * 2; // dens=1 → neutral
+    // drag
+    const drag = inWater ? 2.2 : 0.35;
+    p.vy += ay * dt; p.vx *= (1 - drag * dt); p.vy *= (1 - drag * dt * .6);
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    // walls
+    if (p.x < p.r) { p.x = p.r; p.vx = Math.abs(p.vx) * .4; }
+    if (p.x > W - p.r) { p.x = W - p.r; p.vx = -Math.abs(p.vx) * .4; }
+    if (p.y < p.r) { p.y = p.r; p.vy = Math.abs(p.vy) * .4; }
+    if (p.y > H - p.r) { p.y = H - p.r; p.vy = -Math.abs(p.vy) * .4; }
+    // scoring
+    const inZone = p.y > G.zone.top && p.y < G.zone.bot;
+    if (p.target) {
+      zonePts++;
+      if (inZone && !G.inZoneFlags[i]) { G.inZoneFlags[i] = true; sfx.inZone(); }
+      if (!inZone && G.inZoneFlags[i]) { G.inZoneFlags[i] = false; sfx.outZone(); }
+    }
+  }
+  G.score += zonePts * dt;
+  G.timeLeft -= dt;
+  if (G.timeLeft <= 0) endRound(true);
+}
+
+function tap(x, y) {
+  if (!G.running) return;
+  sfx.tap();
+  const R = 80, F = 5200;
+  for (const p of G.parts) {
+    const dx = p.x - x, dy = p.y - y;
+    const d = Math.max(12, Math.hypot(dx, dy));
+    const f = F / (d * d);
+    p.vx += dx / d * f * 60;
+    p.vy += dy / d * f * 60;
+  }
+}
+
+// ---------- render ----------
+function draw() {
+  const wl = waterLevel();
+  ctx.clearRect(0, 0, W, H);
+  // water
+  const grad = ctx.createLinearGradient(0, wl, 0, H);
+  grad.addColorStop(0, 'rgba(38,98,160,.35)');
+  grad.addColorStop(1, 'rgba(10,30,60,.55)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, wl, W, H - wl);
+  // surface
+  ctx.strokeStyle = 'rgba(120,200,255,.5)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 8) {
+    const y = wl + Math.sin(x * .03 + G.tidePhase * 2) * 2;
+    x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  // zone
+  ctx.fillStyle = 'rgba(87,199,255,.10)';
+  ctx.fillRect(0, G.zone.top, W, G.zone.bot - G.zone.top);
+  ctx.strokeStyle = 'rgba(87,199,255,.35)'; ctx.lineWidth = 1;
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.moveTo(0, G.zone.top); ctx.lineTo(W, G.zone.top);
+  ctx.moveTo(0, G.zone.bot); ctx.lineTo(W, G.zone.bot); ctx.stroke();
+  ctx.setLineDash([]);
+  // particles
+  for (const p of G.parts) {
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7);
+    if (p.target) {
+      ctx.fillStyle = '#ffd24d';
+      ctx.shadowColor = '#ffd24d'; ctx.shadowBlur = 10;
+    } else if (p.decoy) {
+      ctx.fillStyle = '#e8c860'; ctx.shadowBlur = 0;
+    } else {
+      ctx.fillStyle = `hsl(${p.hue},60%,62%)`; ctx.shadowBlur = 0;
+    }
+    ctx.fill(); ctx.shadowBlur = 0;
+    if (p.target) { // star
+      ctx.fillStyle = '#7a5a00';
+      ctx.font = `${p.r * 1.2}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('★', p.x, p.y + 1);
+    }
+  }
+  // timer bar
+  const c = cfg(G.level);
+  const t = Math.max(0, G.timeLeft / c.time);
+  ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fillRect(0, 0, W, 4);
+  ctx.fillStyle = t > .3 ? '#57c7ff' : '#ff4455'; ctx.fillRect(0, 0, W * t, 4);
+  // HUD
+  scoreEl.textContent = Math.floor(G.score);
+  levelEl.textContent = 'ур. ' + G.level;
+}
+
+// ---------- loop ----------
+let last = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(.033, (ts - last) / 1000 || .016);
+  last = ts;
+  if (G.running) step(dt);
+  if (W && H) draw();
+}
+
+// ---------- flow ----------
+function start(level) {
+  G.level = level; G.score = 0;
+  resize(); spawn();
+  G.running = true;
+  ov.style.display = 'none';
+  A(); // unlock audio
+}
+function endRound(win) {
+  G.running = false;
+  const s = Math.floor(G.score);
+  if (s > G.best) { G.best = s; try { localStorage.setItem('tidal-best', String(s)); } catch (e) {} }
+  if (win) {
+    sfx.win();
+    ovTitle.textContent = '🌊 Прилив пройден!';
+    ovStat.innerHTML = `Очки: <b>${s}</b> · рекорд ${G.best}<br>Уровень ${G.level + 1} будет сложнее`;
+    ovBtn.textContent = 'Следующий уровень';
+    ov.style.display = 'flex';
+    G.level++;
+  } else {
+    sfx.fail();
+    ovTitle.textContent = '💦 Вода забрала';
+    ovStat.innerHTML = `Очки: <b>${s}</b> · рекорд ${G.best}<br>Держи ⭐-частицы в голубой зоне, тапай для толчков`;
+    ovBtn.textContent = 'Ещё раз';
+    ov.style.display = 'flex';
+    G.level = 1;
+  }
+}
+ovBtn.addEventListener('click', () => start(G.level));
+
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect();
+  tap(e.clientX - r.left, e.clientY - r.top);
+});
+
+resize();
+requestAnimationFrame(loop);
+// auto-start on first tap if overlay hidden
+ovTitle.textContent = '🌊 Приливный бассейн';
+ovStat.innerHTML = '⭐-частицы тонут и всплывают вместе с приливом.<br>Держи их в голубой зоне. Тап = толчок в точку.<br>Рекорд: <b>' + G.best + '</b>';
+ovBtn.textContent = 'Играть';
+ov.style.display = 'flex';
+})();
+</script>
+</body>
+</html>
