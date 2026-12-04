@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Кинетическая паутина</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0a0f;
+  overflow: hidden;
+  touch-action: none;
+  font-family: monospace;
+  color: #e0e0e0;
+}
+#canvas { display: block; width: 100%; height: 100%; }
+#hud {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px;
+  pointer-events: none;
+  z-index: 10;
+}
+#hud span {
+  background: rgba(10,10,15,0.7);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  letter-spacing: 1px;
+}
+#score { color: #4fc3f7; }
+#timer { color: #a5d6a7; }
+#level { color: #ffab91; }
+#breath { color: #ce93d8; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  background: rgba(10,10,15,0.88);
+  z-index: 20;
+  text-align: center;
+  padding: 24px;
+}
+#overlay h1 { font-size: 26px; margin-bottom: 14px; color: #4fc3f7; letter-spacing: 2px; }
+#overlay p { font-size: 14px; line-height: 1.7; margin-bottom: 22px; color: #b0b0b8; max-width: 420px; }
+#overlay button {
+  font-family: monospace;
+  font-size: 16px;
+  padding: 12px 34px;
+  background: #1a2a3a;
+  color: #4fc3f7;
+  border: 1px solid #4fc3f7;
+  border-radius: 6px;
+  letter-spacing: 1px;
+  cursor: pointer;
+}
+#overlay button:active { background: #2a3a4a; }
+#hint {
+  position: fixed; bottom: 12px; left: 0; right: 0;
+  text-align: center;
+  font-size: 12px;
+  color: #607080;
+  pointer-events: none;
+  z-index: 10;
+}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <span id="score">0</span>
+  <span id="level">УР 1</span>
+  <span id="timer">30с</span>
+  <span id="breath">дыхание</span>
+</div>
+<div id="hint">свайп по связи — перерез · тап-тап узлы — сшивка</div>
+<div id="overlay">
+  <h1>КИНЕТИЧЕСКАЯ ПАУТИНА</h1>
+  <p>Паутина живёт: пружины и резины тянут узлы, каждые несколько секунд она
+  <b>дышит</b> — связи натягиваются, слабые рвутся.<br><br>
+  <b>Свайп по связи</b> — перерез.<br>
+  <b>Тап по узлу, затем по второму</b> — сшивка (если близко).<br><br>
+  Держи паутину <b>связной</b> K секунд. На высоких уровнях — ещё и
+  <b>не давай натяжению &gt; 50%</b>.</p>
+  <button id="startBtn">СТАРТ</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+"use strict";
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- AUDIO ----------
+let AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); return AC; }
+function tone(freq, dur, type, gain, slideTo) {
+  const ac = audio();
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), ac.currentTime + dur);
+  g.gain.setValueAtTime(gain || 0.04, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+function sfx() {
+  return {
+    cut()  { tone(300, 0.05, 'square', 0.05); },
+    stitch(){ tone(500, 0.08, 'triangle', 0.05); },
+    err()  { tone(120, 0.15, 'sawtooth', 0.04); },
+    breath(){ tone(60, 0.3, 'sine', 0.08, 45); },
+    snap() { tone(800, 0.15, 'sawtooth', 0.05, 200); },
+    over() { tone(100, 0.4, 'sine', 0.09, 50); },
+    win()  { [400, 600, 800].forEach((f, i) => setTimeout(() => tone(f, 0.18, 'triangle', 0.05), i * 90)); }
+  };
+}
+const SFX = sfx();
+
+// ---------- LEVELS ----------
+const LEVELS = [
+  { n: 8,  K: 30, tMin: 5, tMax: 6, breakAt: 2.2, tensionGoal: 0,   rubber: false,  worms: 0, vib: 0,  randT: false, linkMax: 1.05 },
+  { n: 8,  K: 35, tMin: 5, tMax: 6, breakAt: 2.0, tensionGoal: 0,   rubber: false,  worms: 0, vib: 0,  randT: false, linkMax: 1.0 },
+  { n: 10, K: 40, tMin: 4.5,tMax: 6, breakAt: 1.9, tensionGoal: 0,   rubber: true,   worms: 0, vib: 0,  randT: false, linkMax: 1.0 },
+  { n: 10, K: 45, tMin: 4,  tMax: 6, breakAt: 1.8, tensionGoal: 0,   rubber: true,   worms: 1, vib: 0,  randT: false, linkMax: 1.0 },
+  { n: 12, K: 50, tMin: 3,  tMax: 7, breakAt: 1.7, tensionGoal: 0,   rubber: true,   worms: 1, vib: 0,  randT: true,  linkMax: 1.0 },
+  { n: 12, K: 55, tMin: 3,  tMax: 7, breakAt: 1.6, tensionGoal: 0,   rubber: true,   worms: 2, vib: 1,  randT: true,  linkMax: 0.95 },
+  { n: 14, K: 60, tMin: 3,  tMax: 7, breakAt: 1.5, tensionGoal: 0.5, rubber: true,   worms: 2, vib: 1,  randT: true,  linkMax: 0.95 },
+  { n: 14, K: 60, tMin: 2.5,tMax: 6, breakAt: 1.4, tensionGoal: 0.5, rubber: true,   worms: 2, vib: 2,  randT: true,  linkMax: 0.9 }
+];
+
+// ---------- STATE ----------
+let nodes = [], links = [];
+let level = 0, score = 0;
+let remain = 0, nextBreath = 0, breathPhase = 0;
+let running = false, over = false, winFlash = 0;
+let selected = null; // node index for stitching
+let errors = 0;
+let maxTension = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+function makeGraph(n) {
+  nodes = [];
+  const cx = W / 2, cy = H / 2;
+  const R = Math.min(W, H) * 0.33;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + rand(-0.2, 0.2);
+    const r = R * rand(0.55, 1.0);
+    nodes.push({
+      x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r,
+      vx: 0, vy: 0,
+      worm: false, vib: false,
+      restX: cx + Math.cos(a) * r, restY: cy + Math.sin(a) * r
+    });
+  }
+  // spanning tree (connect in order with randomness)
+  links = [];
+  const order = nodes.map((_, i) => i).sort(() => Math.random() - 0.5);
+  for (let i = 1; i < n; i++) {
+    const a = order[i];
+    // connect to nearest already-linked node
+    let best = -1, bd = 1e9;
+    for (let j = 0; j < i; j++) {
+      const b = order[j];
+      const d = dist(a, b);
+      if (d < bd) { bd = d; best = b; }
+    }
+    addLink(a, best, 'spring');
+  }
+  // a few extra edges for redundancy (but not too many)
+  let extra = Math.floor(n * 0.7);
+  let guard = 0;
+  while (extra > 0 && guard++ < 60) {
+    const a = Math.floor(Math.random() * n), b = Math.floor(Math.random() * n);
+    if (a !== b && !hasLink(a, b)) {
+      if (dist(a, b) < Math.min(W, H) * 0.28) { addLink(a, b, Math.random() < 0.4 ? 'rubber' : 'spring'); extra--; }
+    }
+  }
+}
+function hasLink(a, b) { return links.some(l => (l.a === a && l.b === b) || (l.a === b && l.b === a)); }
+function dist(a, b) { const dx = nodes[a].x - nodes[b].x, dy = nodes[a].y - nodes[b].y; return Math.hypot(dx, dy); }
+function addLink(a, b, type) {
+  const d = dist(a, b);
+  links.push({ a, b, type, rest: d * 1.02, tension: 0, strain: 0 });
+}
+
+function setupLevel(idx) {
+  const L = LEVELS[idx];
+  makeGraph(L.n);
+  // mark special nodes
+  for (let i = 0; i < L.worms && i < nodes.length; i++) nodes[Math.floor(Math.random() * nodes.length)].worm = true;
+  for (let i = 0; i < L.vib && i < nodes.length; i++) { const k = Math.floor(Math.random() * nodes.length); if (!nodes[k].worm) nodes[k].vib = true; }
+  remain = L.K;
+  nextBreath = rand(L.tMin, L.tMax);
+  breathPhase = 0;
+  selected = null;
+  errors = 0;
+  maxTension = 0;
+}
+
+// ---------- PHYSICS ----------
+function step(dt) {
+  const L = LEVELS[level];
+  const cx = W / 2, cy = H / 2;
+  // breath energy: periodic impulse
+  breathPhase += dt;
+  if (breathPhase >= nextBreath) {
+    doBreath(L);
+    breathPhase = 0;
+    nextBreath = L.randT ? rand(L.tMin, L.tMax) : rand(L.tMin, L.tMax);
+  }
+  // node dynamics
+  for (const nd of nodes) {
+    let fx = 0, fy = 0;
+    // spring back to rest position (keeps web on screen)
+    const kx = nd.worm ? 0.4 : 1.0;
+    fx += (nd.restX - nd.x) * 1.1 * kx;
+    fy += (nd.restY - nd.y) * 1.1 * kx;
+    if (nd.vib) { fx += Math.sin(performance.now() * 0.011 + nd.restX) * 6; fy += Math.cos(performance.now() * 0.013 + nd.restY) * 6; }
+    nd.vx += fx * dt; nd.vy += fy * dt;
+  }
+  // link forces (spring / rubber)
+  for (const l of links) {
+    const A = nodes[l.a], B = nodes[l.b];
+    const dx = B.x - A.x, dy = B.y - A.y;
+    const d = Math.hypot(dx, dy) || 0.001;
+    const strain = d / l.rest; // 1 = rest
+    l.strain = strain;
+    l.tension = Math.max(0, strain - 1); // 0..
+    const nx = dx / d, ny = dy / d;
+    let k;
+    if (l.type === 'rubber') { k = 3 + 9 * Math.max(0, strain - 1); } // stiffens
+    else { k = 4; }
+    const f = k * (strain - 1);
+    A.vx += nx * f * dt * 2.2; A.vy += ny * f * dt * 2.2;
+    B.vx -= nx * f * dt * 2.2; B.vy -= ny * f * dt * 2.2;
+  }
+  // integrate
+  const damp = 0.96;
+  for (const nd of nodes) {
+    nd.vx *= damp; nd.vy *= damp;
+    nd.x += nd.vx * dt * 60; nd.y += nd.vy * dt * 60;
+    const m = 14;
+    if (nd.x < m) { nd.x = m; nd.vx *= -0.5; }
+    if (nd.x > W - m) { nd.x = W - m; nd.vx *= -0.5; }
+    if (nd.y < m + 44) { nd.y = m + 44; nd.vy *= -0.5; }
+    if (nd.y > H - m) { nd.y = H - m; nd.vy *= -0.5; }
+  }
+  // break overstretched links
+  for (let i = links.length - 1; i >= 0; i--) {
+    const l = links[i];
+    const lim = l.type === 'rubber' ? L.breakAt * 1.15 : L.breakAt;
+    if (l.strain > lim) { links.splice(i, 1); SFX.snap(); }
+  }
+  maxTension = 0;
+  for (const l of links) maxTension = Math.max(maxTension, l.tension);
+}
+
+function doBreath(L) {
+  SFX.breath();
+  for (const nd of nodes) {
+    const mul = nd.worm ? 0.5 : (nd.vib ? 2.0 : 1.0);
+    nd.vx += rand(-1, 1) * 5 * mul;
+    nd.vy += rand(-1, 1) * 5 * mul;
+  }
+  // pre-stress: stretch 2 random links
+  for (let i = 0; i < 2 && links.length; i++) {
+    const l = links[Math.floor(Math.random() * links.length)];
+    l.rest *= 0.82; // now dist/rest > 1 -> tension
+  }
+}
+
+// ---------- GRAPH ----------
+function isConnected() {
+  const n = nodes.length;
+  if (n <= 1) return true;
+  const adj = Array.from({ length: n }, () => []);
+  for (const l of links) { adj[l.a].push(l.b); adj[l.b].push(l.a); }
+  const seen = new Array(n).fill(false);
+  const stack = [0]; seen[0] = true; let cnt = 1;
+  while (stack.length) {
+    const u = stack.pop();
+    for (const v of adj[u]) if (!seen[v]) { seen[v] = true; cnt++; stack.push(v); }
+  }
+  return cnt === n;
+}
+
+// ---------- RENDER ----------
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  const L = LEVELS[level];
+  // links
+  for (const l of links) {
+    const A = nodes[l.a], B = nodes[l.b];
+    const t = Math.min(1, l.tension / 0.5);
+    const r = Math.floor(90 + t * 140), g = Math.floor(150 - t * 90), b = Math.floor(210 - t * 140);
+    ctx.strokeStyle = `rgb(${r},${g},${b})`;
+    ctx.lineWidth = l.type === 'rubber' ? 3.5 : 2;
+    ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+    if (l.type === 'rubber') {
+      ctx.strokeStyle = 'rgba(206,147,216,0.5)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  // nodes
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    let col = '#4fc3f7';
+    if (nd.worm) col = '#ffb74d';
+    if (nd.vib) col = '#ce93d8';
+    if (selected === i) col = '#fff';
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, selected === i ? 11 : 8, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    if (selected === i) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(nd.x, nd.y, 15, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  // tension meter
+  const pct = Math.min(100, Math.round(maxTension / 0.5 * 100));
+  ctx.fillStyle = 'rgba(10,10,15,0.7)';
+  ctx.fillRect(12, H - 34, 120, 12);
+  ctx.fillStyle = pct > 50 ? '#ff7043' : '#4fc3f7';
+  ctx.fillRect(14, H - 32, 116 * (maxTension / 0.5), 8);
+  ctx.fillStyle = '#8090a0';
+  ctx.font = '11px monospace';
+  ctx.fillText('натяжение', 12, H - 40);
+  if (L.tensionGoal > 0) {
+    ctx.fillStyle = maxTension > L.tensionGoal ? '#ff7043' : '#607080';
+    ctx.fillText('лимит ' + Math.round(L.tensionGoal * 100) + '%', 80, H - 40);
+  }
+  if (winFlash > 0) {
+    ctx.fillStyle = `rgba(79,195,247,${winFlash * 0.25})`;
+    ctx.fillRect(0, 0, W, H);
+    winFlash -= 0.02;
+  }
+}
+
+// ---------- LOOP ----------
+let lastT = 0;
+function loop(t) {
+  if (!running) return;
+  const dt = Math.min(0.033, (t - lastT) / 1000 || 0.016);
+  lastT = t;
+  step(dt);
+  // game logic
+  remain -= dt;
+  if (!isConnected() || remain <= 0) {
+    const won = isConnected() && remain <= 0;
+    endLevel(won);
+  }
+  draw();
+  updateHud();
+  requestAnimationFrame(loop);
+}
+
+function updateHud() {
+  document.getElementById('score').textContent = score;
+  document.getElementById('level').textContent = 'УР ' + (level + 1);
+  document.getElementById('timer').textContent = Math.max(0, Math.ceil(remain)) + 'с';
+  document.getElementById('breath').textContent = 'дых ' + Math.max(0, Math.ceil(nextBreath - breathPhase)) + 'с';
+}
+
+function endLevel(won) {
+  running = false;
+  if (won) {
+    const bonus = Math.max(0, 4 - links.length) * 5; // fewer links = bonus (approx)
+    score += Math.round(LEVELS[level].K * 10 - errors * 20) + bonus;
+    SFX.win();
+    winFlash = 1;
+    level++;
+    if (level >= LEVELS.length) { level = LEVELS.length - 1; }
+    showOverlay('ВЫДЕРЖАНО!', 'Паутина жива ' + LEVELS[level - 1 || 0].K + 'с. + очки. Уровень ' + (level + 1) + '.', 'ПРОДОЛЖИТЬ', start);
+  } else {
+    SFX.over();
+    showOverlay('РАЗВАЛИЛАСЬ', 'Паутина потеряла связность. Очки: ' + score, 'ЗАНОВО', () => { score = 0; level = 0; start(); });
+  }
+}
+
+// ---------- OVERLAY ----------
+const overlay = document.getElementById('overlay');
+function showOverlay(title, body, btn, cb) {
+  overlay.style.display = 'flex';
+  overlay.querySelector('h1').textContent = title;
+  overlay.querySelector('p').innerHTML = body;
+  const b = overlay.querySelector('button');
+  b.textContent = btn;
+  b.onclick = () => { overlay.style.display = 'none'; cb(); };
+}
+
+function start() {
+  audio();
+  setupLevel(level);
+  running = true; over = false;
+  lastT = performance.now();
+  requestAnimationFrame(loop);
+}
+document.getElementById('startBtn').onclick = () => { audio(); score = 0; level = 0; start(); };
+
+// ---------- INPUT ----------
+let pStart = null, pMove = null, moved = false;
+function pt(e) {
+  const t = e.touches ? e.touches[0] : e;
+  return { x: t.clientX, y: t.clientY };
+}
+function down(e) {
+  if (!running) return;
+  e.preventDefault();
+  pStart = pt(e); pMove = pStart; moved = false;
+  // node tap?
+  for (let i = 0; i < nodes.length; i++) {
+    if (Math.hypot(nodes[i].x - pStart.x, nodes[i].y - pStart.y) < 22) {
+      if (selected === null) { selected = i; }
+      else if (selected === i) { selected = null; }
+      else {
+        const d = dist(selected, i);
+        if (d < Math.min(W, H) * LEVELS[level].linkMax * 0.42) {
+          if (!hasLink(selected, i)) { addLink(selected, i, LEVELS[level].rubber && Math.random() < 0.4 ? 'rubber' : 'spring'); SFX.stitch(); }
+          else SFX.err();
+        } else { SFX.err(); }
+        selected = null;
+      }
+      return;
+    }
+  }
+  selected = null;
+}
+function move(e) {
+  if (!pStart) return;
+  e.preventDefault();
+  pMove = pt(e);
+  if (Math.hypot(pMove.x - pStart.x, pMove.y - pStart.y) > 24) moved = true;
+}
+function up(e) {
+  if (!pStart) return;
+  e.preventDefault();
+  if (moved && running) {
+    // cut: find link closest to the swipe segment
+    let best = -1, bd = 1e9;
+    for (let i = 0; i < links.length; i++) {
+      const d = distSeg(pStart, pMove, nodes[links[i].a], nodes[links[i].b]);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best >= 0 && bd < 30) {
+      links.splice(best, 1);
+      SFX.cut();
+    }
+  }
+  pStart = null; pMove = null;
+}
+function distSeg(p1, p2, q1, q2) {
+  const dx = p2.x - p1.x, dy = p2.y - p1.y;
+  const len2 = dx * dx + dy * dy || 1;
+  let t = ((q1.x - p1.x) * dx + (q1.y - p1.y) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const px = p1.x + t * dx, py = p1.y + t * dy;
+  return Math.hypot(q1.x - px, q1.y - py);
+}
+canvas.addEventListener('mousedown', down);
+canvas.addEventListener('mousemove', move);
+canvas.addEventListener('mouseup', up);
+canvas.addEventListener('touchstart', down, { passive: false });
+canvas.addEventListener('touchmove', move, { passive: false });
+canvas.addEventListener('touchend', up, { passive: false });
+</script>
+</body>
+</html>
