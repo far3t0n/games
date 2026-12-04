@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🔨 Whack</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔨</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#ff6644; --card:#1a1a2e; --border:#2a2a4a; --hole:#1a1208; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#score { text-align:center; font-size:28px; color:var(--acc); margin-bottom:4px; font-weight:bold; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:#888; min-height:20px; }
+.grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+.hole { width:100%; aspect-ratio:1; background:var(--hole); border-radius:50%; position:relative; overflow:hidden; cursor:pointer; border:3px solid #2a1a0a; }
+.mole { position:absolute; bottom:0; left:50%; transform:translateX(-50%) translateY(100%); font-size:40px; transition:transform 0.15s ease-out; pointer-events:none; }
+.hole.active .mole { transform:translateX(-50%) translateY(10%); }
+.hole.whacked { animation:whack 0.2s ease-out; }
+@keyframes whack { 0%{transform:scale(1)} 50%{transform:scale(0.9)} 100%{transform:scale(1)} }
+.timer { text-align:center; font-size:14px; color:#666; margin-top:8px; }
+.combo { text-align:center; font-size:14px; color:#ff6b6b; margin-top:4px; min-height:20px; }
+.btn { display:block; width:100%; padding:12px; margin-top:14px; background:var(--acc); color:#fff; border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🔨 Whack</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="status">Бей кротиков! 30 сек</div>
+    <div class="grid" id="grid"></div>
+    <div class="combo" id="combo"></div>
+    <div class="timer" id="timer"></div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const grid = document.getElementById('grid');
+const scoreEl = document.getElementById('score');
+const statusEl = document.getElementById('status');
+const timerEl = document.getElementById('timer');
+const comboEl = document.getElementById('combo');
+const startBtn = document.getElementById('start');
+
+let score = 0, timeLeft = 30, running = false, timer = null;
+let moleTimer = null, combo = 0;
+let holes = [];
+
+function buildGrid() {
+  grid.innerHTML = '';
+  holes = [];
+  for (let i = 0; i < 9; i++) {
+    const hole = document.createElement('div');
+    hole.className = 'hole';
+    hole.innerHTML = '<div class="mole">🐹</div>';
+    hole.addEventListener('click', () => onTap(hole));
+    grid.appendChild(hole);
+    holes.push(hole);
+  }
+}
+
+function onTap(hole) {
+  if (!running) return;
+  if (!hole.classList.contains('active')) return;
+  
+  score++;
+  combo++;
+  if (combo >= 3) comboEl.textContent = '🔥 x' + combo;
+  else comboEl.textContent = '';
+  scoreEl.textContent = score;
+  
+  hole.classList.add('whacked');
+  setTimeout(() => hole.classList.remove('whacked'), 200);
+  hole.classList.remove('active');
+}
+
+function popMole() {
+  if (!running) return;
+  
+  // Pick a random inactive hole
+  const inactive = holes.filter(h => !h.classList.contains('active'));
+  if (inactive.length > 0) {
+    const hole = inactive[Math.floor(Math.random() * inactive.length)];
+    hole.classList.add('active');
+    
+    // Auto-hide after random time
+    const hideTime = 600 + Math.random() * 600;
+    setTimeout(() => {
+      if (hole.classList.contains('active')) {
+        hole.classList.remove('active');
+        combo = 0;
+        comboEl.textContent = '';
+      }
+    }, hideTime);
+  }
+  
+  // Schedule next pop
+  const nextDelay = 400 + Math.random() * 600;
+  moleTimer = setTimeout(popMole, nextDelay);
+}
+
+function tick() {
+  timeLeft--;
+  timerEl.textContent = '⏱ ' + timeLeft + 'с';
+  if (timeLeft <= 0) stop();
+}
+
+function start() {
+  score = 0; timeLeft = 30; combo = 0; running = true;
+  scoreEl.textContent = '0';
+  statusEl.textContent = 'Бей кротиков! 30 сек';
+  comboEl.textContent = '';
+  timerEl.textContent = '⏱ 30с';
+  buildGrid();
+  startBtn.textContent = 'Ещё раз';
+  timer = setInterval(tick, 1000);
+  popMole();
+}
+
+function stop() {
+  running = false;
+  clearInterval(timer);
+  clearTimeout(moleTimer);
+  statusEl.textContent = 'Конец! Счёт: ' + score;
+  timerEl.textContent = '';
+  comboEl.textContent = '';
+  holes.forEach(h => h.classList.remove('active'));
+}
+
+startBtn.addEventListener('click', start);
+buildGrid();
+</script>
+</body>
+</html>
