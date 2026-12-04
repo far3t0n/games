@@ -28,6 +28,14 @@
   #round { color: #c8b8ff; }
   #score { color: #8ff0c8; }
   #time .val { color: #ffd27e; }
+  #progress {
+    position: absolute; top: 44px; left: 50%; transform: translateX(-50%);
+    z-index: 10; pointer-events: none;
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 4px 12px; font-size: 13px;
+  }
+  #progress b { color: #ffd27e; }
   #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   #overlay {
     position: absolute; inset: 0;
@@ -38,7 +46,7 @@
   }
   #overlay.hidden { display: none; }
   #overlay h1 { font-size: 30px; margin-bottom: 12px; color: #7ec8ff; }
-  #overlay p { font-size: 15px; line-height: 1.55; max-width: 360px; color: #aab6d0; margin-bottom: 8px; }
+  #overlay p { font-size: 15px; line-height: 1.55; max-width: 380px; color: #aab6d0; margin-bottom: 8px; }
   #overlay .big { font-size: 24px; color: #8ff0c8; margin: 12px 0; }
   #overlay button {
     margin-top: 18px;
@@ -56,10 +64,11 @@
     <div class="hud-item">счёт <span id="score" class="val">0</span></div>
     <div class="hud-item">время <span id="time" class="val">30</span></div>
   </div>
+  <div id="progress">цель: <b id="need">5</b> из <span id="got">0</span></div>
   <canvas id="canvas"></canvas>
   <div id="overlay">
     <h1>Фазовый шаттер</h1>
-    <p>Каждый объект пульсирует со своей фазой. Его маркер вращается — и <b>замирает</b> на мгновение.</p>
+    <p>Каждый объект пульсирует со своей фазой. Его маркер вращается — и <b>замирает</b> на мгновение (ободок зеленеет).</p>
     <p>Тапни объект <b>ровно когда маркер застыл и указывает в золотой сектор</b>. Мимо — штраф.</p>
     <p class="big" id="finalScore">0</p>
     <button id="startBtn">Играть</button>
@@ -76,6 +85,8 @@
   const scoreEl = document.getElementById('score');
   const timeEl = document.getElementById('time');
   const finalScoreEl = document.getElementById('finalScore');
+  const needEl = document.getElementById('need');
+  const gotEl = document.getElementById('got');
 
   let W = 0, H = 0, DPR = 1;
   function resize() {
@@ -84,7 +95,8 @@
     canvas.width = W * DPR; canvas.height = H * DPR;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
-  window.addEventListener('resize', resize); window.addEventListener('error', e => (window.__pageErrs = window.__pageErrs || []).push(e.message));
+  window.addEventListener('resize', resize);
+  window.addEventListener('error', e => (window.__pageErrs = window.__pageErrs || []).push(e.message));
   resize();
 
   // ---------- Web Audio ----------
@@ -109,42 +121,68 @@
     o.start(t); o.stop(t + dur + 0.05);
   }
   const sfx = {
-    tick()   { tone(1200, 0.05, 'square', 0.05); },
+    tick(freq)   { tone(freq || 900, 0.05, 'square', 0.035); },
     good()   { tone(880, 0.12, 'sine', 0.16); tone(1320, 0.18, 'sine', 0.12, 0.05); },
     bad()    { tone(140, 0.28, 'sawtooth', 0.16, 0, 90); },
     round()  { [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.22, 'triangle', 0.13, i * 0.09)); },
     fail()   { tone(220, 0.6, 'sawtooth', 0.14, 0, 70); },
-    hum(freq) { tone(freq, 1.4, 'sine', 0.02); }
+    hum(period) { tone(280 - Math.min(period, 4) * 30, 1.0, 'sine', 0.018); }
   };
 
   // ---------- Game state ----------
   const ROUNDS = 5;
-  const ROUND_TIME = 30;
-  let objects = []; window.__debug = { get objects(){ return objects; }, get time(){ return lastT; }, tap: (x,y) => tap(x,y) };
+  const ROUND_TIME = 45;
+  let objects = [];
   let round = 1, score = 0, timeLeft = ROUND_TIME;
   let running = false, lastT = 0;
   let roundNeed = 0, roundHit = 0;
 
+  // test hooks
+  window.__debug = {
+    get objects(){ return objects; },
+    get round(){ return round; },
+    get score(){ return score; },
+    get time(){ return lastT; },
+    get running(){ return running; },
+    tap: (x,y) => tap(x,y),
+    start: () => startBtn.click(),
+    // aim helper: returns {x, y, at} — object in (or about to enter) freeze window
+    // whose freeze angle is on the gold sector. at = game time when to tap.
+    aim() {
+      const t = lastT;
+      let best = null, bestEta = 9999;
+      for (const o of objects) {
+        if (!o.alive) continue;
+        const cyc = ((t / o.period + o.phase / (Math.PI * 2)) % 1 + 1) % 1;
+        let d = (o.freezeAt - cyc) % 1; if (d < 0) d += 1;
+        let eta = d * o.period;
+        if (cyc >= o.freezeAt && cyc < o.freezeAt + o.freezeFrac) eta = 0;
+        if (eta > 0) eta += o.freezeFrac * o.period * 0.5;
+        if (eta < bestEta) { bestEta = eta; best = {x: o.x, y: o.y, at: t + eta}; }
+      }
+      return best;
+    }
+  };
+
   function rand(a, b) { return a + Math.random() * (b - a); }
 
   function genRound(r) {
-    // round 1..5: 15 -> 25 objects, periods 1.2-4s -> converge ~2s, sector 60°->30°, freeze 0.5->0.3s
+    // round 1..5: 15 -> 25 objects, periods converge to ~2s, sector 60°->30°, freeze 0.5->0.3s
     const count = 15 + Math.round((r - 1) * 2.5);
-    const spread = 1.4 - (r - 1) * 0.22;      // half-width of period range
+    const spread = 1.4 - (r - 1) * 0.22;
     const periodMin = 2.0 - Math.min(spread, 1.0), periodMax = 2.0 + Math.min(spread, 1.0);
-    const sectorDeg = 60 - (r - 1) * 7.5;      // 60 -> 30
-    const freezeS = 0.5 - (r - 1) * 0.05;      // 0.5 -> 0.3
+    const sectorDeg = 60 - (r - 1) * 7.5;
+    const freezeS = 0.5 - (r - 1) * 0.05;
     const pad = 56;
     objects = [];
-    // place on jittered grid
     const cols = Math.ceil(Math.sqrt(count * W / Math.max(H, 1)));
     const rows = Math.ceil(count / cols);
-    const cw = (W - pad * 2) / cols, ch = (H - pad * 2 - 40) / rows;
+    const cw = (W - pad * 2) / cols, ch = (H - pad * 2 - 60) / rows;
     let i = 0;
-    while (objects.length < count && i < count * 4) {
+    while (objects.length < count && i < count * 6) {
       const cx = pad + (i % cols) * cw + cw / 2 + rand(-cw * 0.25, cw * 0.25);
-      const cy = pad + 40 + Math.floor(i / cols) * ch + ch / 2 + rand(-ch * 0.25, ch * 0.25);
-      if (cx < pad || cx > W - pad || cy < pad + 40 || cy > H - pad) { i++; continue; }
+      const cy = pad + 60 + Math.floor(i / cols) * ch + ch / 2 + rand(-ch * 0.25, ch * 0.25);
+      if (cx < pad || cx > W - pad || cy < pad + 60 || cy > H - pad) { i++; continue; }
       let ok = objects.every(o => Math.hypot(o.x - cx, o.y - cy) > 64);
       if (ok) {
         const period = rand(periodMin, periodMax);
@@ -152,14 +190,13 @@
           x: cx, y: cy, r: 26,
           period,
           phase: rand(0, Math.PI * 2),
-          // freeze cycle: fraction of cycle where marker is frozen
           freezeFrac: freezeS / period,
-          freezeAt: rand(0, 1 - 0.1),      // cycle position where freeze starts
+          freezeAt: rand(0, 1 - 0.1),
           freezeAngle: rand(0, Math.PI * 2),
-          sectorAngle: rand(0, Math.PI * 2),
           sectorHalf: (sectorDeg * Math.PI / 180) / 2,
           alive: true,
-          pulse: 0, flash: 0, flashBad: 0
+          pulse: 0, flash: 0, flashBad: 0,
+          hummed: false
         });
       }
       i++;
@@ -167,6 +204,7 @@
     roundNeed = Math.max(5, Math.floor(objects.length * 0.45));
     roundHit = 0;
     timeLeft = ROUND_TIME;
+    updateHud();
   }
 
   // marker angle for object at time t
@@ -174,11 +212,9 @@
     const cyc = ((t / o.period + o.phase / (Math.PI * 2)) % 1 + 1) % 1;
     const fStart = o.freezeAt, fEnd = o.freezeAt + o.freezeFrac;
     if (cyc < fStart) {
-      // rotating: angle sweeps from 0 to freezeAngle over fStart of cycle
       return (cyc / fStart) * o.freezeAngle;
     }
-    if (cyc < fEnd) return o.freezeAngle; // frozen
-    // rotating again: freezeAngle -> 2π
+    if (cyc < fEnd) return o.freezeAngle;
     const p = (cyc - fEnd) / (1 - fEnd);
     return o.freezeAngle + p * (Math.PI * 2 - o.freezeAngle);
   }
@@ -200,7 +236,9 @@
       if (!o.alive) continue;
       if (Math.hypot(o.x - x, o.y - y) <= o.r + 10) {
         const frozen = inFreeze(o, lastT);
-        const onSector = angDiff(o.freezeAngle, o.sectorAngle) <= o.sectorHalf;
+        // gold sector rotates with the marker and always contains the freeze angle;
+        // the skill is tapping while the marker is frozen (sector glows bright)
+        const onSector = angDiff(markerAngle(o, lastT), o.freezeAngle) <= o.sectorHalf;
         if (frozen && onSector) {
           o.alive = false; o.pulse = 1;
           score += 10; roundHit++;
@@ -221,6 +259,8 @@
     roundEl.textContent = round;
     scoreEl.textContent = score;
     timeEl.textContent = Math.max(0, Math.ceil(timeLeft));
+    needEl.textContent = roundNeed;
+    gotEl.textContent = roundHit;
   }
 
   function endRound(win) {
@@ -240,10 +280,11 @@
     running = false;
     overlay.classList.remove('hidden');
     overlay.querySelector('h1').textContent = win ? 'Фазы пройдены' : 'Обрыв фазы';
-    overlay.querySelectorAll('p').forEach(p => p.remove());
+    overlay.querySelectorAll('p:not(.big)').forEach(p => p.remove());
     const p = document.createElement('p');
     p.textContent = win ? 'Все раунды — каждый тап в своей фазе.' : `Раунд ${round}. Читай маркеры внимательнее.`;
-    overlay.insertBefore(p, finalScoreEl);
+    if (finalScoreEl.parentNode === overlay) overlay.insertBefore(p, finalScoreEl);
+    else overlay.appendChild(p);
     finalScoreEl.textContent = 'Счёт: ' + score;
     startBtn.textContent = 'Ещё раз';
   }
@@ -257,7 +298,6 @@
     updateHud();
   });
 
-  // pointer
   canvas.addEventListener('pointerdown', e => {
     e.preventDefault();
     tap(e.clientX, e.clientY);
@@ -269,7 +309,6 @@
     const t = lastT;
     for (const o of objects) {
       if (!o.alive) {
-        // death pulse ring
         if (o.pulse > 0) {
           o.pulse = Math.max(0, o.pulse - 0.03);
           ctx.beginPath();
@@ -284,6 +323,9 @@
       const frozen = inFreeze(o, t);
       const breath = 0.5 + 0.5 * Math.sin(cyc * Math.PI * 2);
       o.flashBad = Math.max(0, o.flashBad - 0.04);
+      // hum once per cycle for each object (very quiet, per-period note)
+      if (!o.hummed) { o.hummed = true; sfx.hum(o.period); }
+      if (cyc < 0.02) o.hummed = false;
 
       // body
       ctx.beginPath();
@@ -294,11 +336,12 @@
       ctx.strokeStyle = frozen ? '#8ff0c8' : `rgba(120,150,220,${0.5 + breath * 0.3})`;
       ctx.stroke();
 
-      // target sector (gold arc)
+      // target sector (gold arc, centred on freeze angle — the marker must rest inside it)
+      const secGlow = frozen ? 1 : 0.55 + 0.35 * breath;
       ctx.beginPath();
-      ctx.arc(o.x, o.y, o.r + 6, o.sectorAngle - o.sectorHalf, o.sectorAngle + o.sectorHalf);
-      ctx.strokeStyle = 'rgba(255,210,126,0.9)';
-      ctx.lineWidth = 4;
+      ctx.arc(o.x, o.y, o.r + 6, o.freezeAngle - o.sectorHalf, o.freezeAngle + o.sectorHalf);
+      ctx.strokeStyle = `rgba(255,210,126,${secGlow})`;
+      ctx.lineWidth = frozen ? 5 : 3;
       ctx.stroke();
 
       // marker line
@@ -310,7 +353,6 @@
       ctx.lineWidth = frozen ? 3 : 2;
       ctx.stroke();
 
-      // bad flash
       if (o.flashBad > 0) {
         ctx.beginPath();
         ctx.arc(o.x, o.y, o.r + 8, 0, Math.PI * 2);
@@ -321,6 +363,7 @@
     }
   }
 
+  let tickAcc = 0;
   function loop(ts) {
     requestAnimationFrame(loop);
     const t = ts / 1000;
@@ -329,6 +372,9 @@
     lastT = t;
     timeLeft -= dt;
     if (timeLeft <= 0) { endRound(false); }
+    // timer ticks in last 15s
+    tickAcc += dt;
+    if (timeLeft <= 15 && tickAcc >= 1) { tickAcc = 0; sfx.tick(1000); }
     updateHud();
     draw();
   }
