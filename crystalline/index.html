@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Кристалл (crystalline)</title>
+<style>
+  :root { --bg:#0b0e14; --fg:#cfd8e3; --acc:#6ee7b7; --warn:#f87171; --dim:#3a4656; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,monospace; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; flex-direction:column; }
+  #hud { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; font-size:14px; gap:8px; }
+  #hud .val { color:var(--acc); font-weight:bold; }
+  #bar { height:6px; background:var(--dim); margin:0 12px; border-radius:3px; overflow:hidden; }
+  #bar i { display:block; height:100%; width:0%; background:var(--acc); transition:width .15s; }
+  #cv { flex:1; width:100%; touch-action:none; display:block; }
+  #msg { position:fixed; left:50%; top:38%; transform:translate(-50%,-50%); text-align:center; z-index:5; background:rgba(11,14,20,.92); border:1px solid var(--dim); padding:24px 28px; border-radius:12px; max-width:88%; }
+  #msg h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+  #msg p { font-size:13px; line-height:1.5; color:var(--fg); }
+  #msg button { margin-top:14px; background:var(--acc); color:#04221a; border:0; padding:10px 22px; font-size:15px; border-radius:8px; font-weight:bold; cursor:pointer; }
+  .sym-good { color:var(--acc); } .sym-bad { color:var(--warn); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div>ур. <span class="val" id="lv">1</span></div>
+    <div>симм <span class="val" id="sym">0%</span></div>
+    <div>K <span class="val" id="kt">0</span></div>
+    <div>счёт <span class="val" id="sc">0</span></div>
+  </div>
+  <div id="bar"><i id="bfill"></i></div>
+  <canvas id="cv"></canvas>
+</div>
+<div id="msg">
+  <h1>Кристалл</h1>
+  <p>Тапай — бросай атомы. Кристалл сам выбирает, куда прирастить.<br>Удерживай симметрию (Dₙ) выше 70% — K секунд для уровня.<br>Атомы отваливаются со временем. Симметрия &lt; 30% = конец.</p>
+  <button id="start">Играть</button>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W,H,CX,CY,R,hexR;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W*dpr; cv.height = H*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  CX = W/2; CY = H/2 + 10;
+  hexR = Math.min(W,H)/26;
+}
+window.addEventListener('resize', resize); resize();
+
+// hex grid axes
+const HEX = [];
+for (let q=-12;q<=12;q++) for (let r=-12;r<=12;r++) {
+  const s=-q-r; if (Math.abs(s)>12) continue;
+  HEX.push({q,r,s});
+}
+function hexPix(c){ return { x: CX + hexR*1.5*c.q, y: CY + hexR*Math.sqrt(3)*(c.r + c.q/2) }; }
+function pixHex(x,y){
+  const px=(x-CX)/hexR, py=(y-CY)/(hexR*Math.sqrt(3));
+  let q = px*2/3, r = py - px/3;
+  // cube round
+  let s=-q-r;
+  let rq=Math.round(q), rr=Math.round(r), rs=Math.round(s);
+  const dq=Math.abs(rq-q), dr=Math.abs(rr-r), ds=Math.abs(rs-s);
+  if (dq>dr && dq>ds) rq=-rr-rs; else if (dr>ds) rr=-rq-rs;
+  return {q:rq,r:rr,s:-rq-rr};
+}
+const key = c => c.q+','+c.r;
+const NEIGH = [[1,0],[-1,0],[0,1],[0,-1],[1,-1],[-1,1]];
+
+// ---- audio ----
+let AC=null;
+function audio(){ if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)(); return AC; }
+function tone(f,dur,gain,type,slideTo){
+  try{
+    const ac=audio(); if(ac.state==='suspended') ac.resume();
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.type=type||'sine'; o.frequency.setValueAtTime(f,ac.currentTime);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime+dur);
+    g.gain.setValueAtTime(gain||0.08, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime+dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime+dur+0.02);
+  }catch(e){}
+}
+const sTick=()=>tone(500,0.03,0.06,'square');
+const sAttach=()=>tone(300,0.05,0.08,'triangle');
+const sSym=()=>tone(800,0.12,0.025,'sine');
+const sDrop=()=>tone(200,0.08,0.09,'sawtooth',150);
+const sBip=()=>tone(400,0.1,0.07,'square');
+const sRound=()=>{ [400,600,800].forEach((f,i)=>setTimeout(()=>tone(f,0.15,0.09,'triangle'),i*90)); };
+const sOver=()=>tone(100,0.4,0.12,'sawtooth',50);
+
+// ---- game state ----
+let atoms = new Map(); // key -> {c, born}
+let level=1, score=0, kTimer=0, dropTimer=0, lowTimer=0, running=false, over=false;
+let symPct=0, lastSymGood=false, lowWarned=false;
+let particles=[];
+
+const LV = n => {
+  const i = Math.min(n,8);
+  return {
+    n: [3,3,4,4,5,5,6,6][i-1],
+    T:  [8,8,6,6,5,5,3,3][i-1],
+    K:  [30,30,40,40,50,50,60,60][i-1],
+    minA: [10,10,20,20,30,30,40,40][i-1],
+    double: i>=7,
+    heat: i>=5
+  };
+};
+
+
+function neighbors(c){
+  const out=[];
+  for(const [dq,dr] of NEIGH){
+    const c2 = {q:c.q+dq, r:c.r+dr, s:-(c.q+dq)-(c.r+dr)};
+    if (atoms.has(key(c2))) out.push(c2);
+  }
+  return out;
+}
+
+function surfaceEnergy(c){
+  let best=1e9;
+  for(const a of atoms.values()){
+    const d = hexDist(c, a.c);
+    if (d===1) { best=0; break; }
+    best = Math.min(best, d);
+  }
+  const nb = neighbors(c).length;
+  return best*10 - nb*3;
+}
+function hexDist(a,b){
+  return (Math.abs(a.q-b.q)+Math.abs(a.r-b.r)+Math.abs(a.s-b.s))/2;
+}
+
+function throwAtom(px,py){
+  if (!running || over) return;
+  audio();
+  const t = LV(level);
+  if (atoms.size > 90) return;
+  const c = pixHex(px,py);
+  const k = key(c);
+  if (atoms.has(k)) { sTick(); return; }
+  if (atoms.size < 3) { // seed center
+    atoms.set(k, {c, born:performance.now()});
+    sAttach(); spawnPulse(c, '#6ee7b7');
+    return;
+  }
+  // find edge cell with min energy within radius 6 of tap
+  let cand=null, bestE=1e9;
+  for (const cell of HEX) {
+    if (hexDist(cell,c) > 6) continue;
+    if (atoms.has(key(cell))) continue;
+    // must be adjacent to crystal
+    let adj=false;
+    for (const [dq,dr] of NEIGH) {
+      if (atoms.has(key({q:cell.q+dq,r:cell.r+dr,s:-(cell.q+dq)-(cell.r+dr)}))) { adj=true; break; }
+    }
+    if (!adj) continue;
+    const e = surfaceEnergy(cell) + hexDist(cell,c)*0.3;
+    if (e < bestE) { bestE=e; cand=cell; }
+  }
+  if (!cand) { // too far — allow if adjacent anywhere (fallback: attach to nearest edge)
+    let bn=1e9;
+    for (const a of atoms.values()) {
+      const d=hexDist(c,a.c);
+      if (d<bn){bn=d;}
+    }
+    if (bn>8) { sTick(); return; }
+    for (const cell of HEX) {
+      if (atoms.has(key(cell))) continue;
+      let adj=false;
+      for (const [dq,dr] of NEIGH) if (atoms.has(key({q:cell.q+dq,r:cell.r+dr,s:-(cell.q+dq)-(cell.r+dr)}))) { adj=true; break; }
+      if (!adj) continue;
+      const e = surfaceEnergy(cell)+hexDist(cell,cand||c)*0.3;
+      if (e<bestE){bestE=e;cand=cell;}
+    }
+    if (!cand) { sTick(); return; }
+  }
+  atoms.set(key(cand), {c:cand, born:performance.now()});
+  sAttach();
+  spawnPulse(cand,'#6ee7b7');
+}
+
+function spawnPulse(c,col){
+  const p=hexPix(c);
+  particles.push({x:p.x,y:p.y,r:2,max:hexR*1.4,col,t:0});
+}
+
+// symmetry D_n: for each rotation k=1..n-1, count atoms where rotated pos also has atom
+function rotation(c, k, n){
+  // rotate by 2πk/n in pixel space then snap to hex
+  const p = hexPix(c);
+  const ang = 2*Math.PI*k/n;
+  const x = CX + (p.x-CX)*Math.cos(ang) - (p.y-CY)*Math.sin(ang);
+  const y = CY + (p.x-CX)*Math.sin(ang) + (p.y-CY)*Math.cos(ang);
+  return pixHex(x,y);
+}
+function symmetry(){
+  const t = LV(level);
+  const n = t.n;
+  const arr = [...atoms.values()].map(a=>a.c);
+  if (arr.length < 2) return 0;
+  const set = new Set(arr.map(key));
+  let total=0, matched=0;
+  for (let k=1;k<n;k++){
+    for (const c of arr) {
+      const rc = rotation(c,k,n);
+      total++;
+      if (set.has(key(rc))) matched++;
+    }
+  }
+  return total? matched/total : 0;
+}
+
+function dropAtom(){
+  const t = LV(level);
+  const edge=[];
+  for (const a of atoms.values()) if (neighbors(a.c).length>0 && neighbors(a.c).length < 6) edge.push(a);
+  const pool = edge.length? edge : [...atoms.values()];
+  if (!pool.length) return;
+  const n = t.double?2:1;
+  for(let i=0;i<n;i++){
+    const a = pool[Math.floor(Math.random()*pool.length)];
+    if(!a) continue;
+    atoms.delete(key(a.c));
+    spawnPulse(a.c,'#f87171');
+  }
+  sDrop();
+}
+
+function hud(){
+  document.getElementById('lv').textContent = level;
+  const s = Math.round(symPct*100);
+  const el = document.getElementById('sym');
+  el.textContent = s+'%';
+  el.className = 'val ' + (symPct>0.7?'sym-good':'sym-bad');
+  document.getElementById('kt').textContent = Math.floor(kTimer);
+  document.getElementById('sc').textContent = score;
+  const t = LV(level);
+  document.getElementById('bfill').style.width = Math.min(100,kTimer/t.K*100)+'%';
+}
+
+function endGame(win){
+  over = true; running=false;
+  if (win) sRound(); else sOver();
+  const m = document.getElementById('msg');
+  m.querySelector('h1').textContent = win? 'Уровень пройден!' : 'Кристалл рассыпался';
+  m.querySelector('p').innerHTML = 'Счёт: <b>'+score+'</b><br>Уровень: '+level;
+  const b = m.querySelector('button');
+  b.textContent = win? 'Следующий уровень' : 'Заново';
+  b.onclick = () => { m.style.display='none'; startLevel(win? level+1 : 1); };
+  m.style.display='block';
+}
+
+function startLevel(lv){
+  level=lv; atoms.clear(); particles=[];
+  kTimer=0; dropTimer=0; lowTimer=0; over=false; running=true;
+  lastSymGood=false; lowWarned=false;
+  // seed: center atom
+  atoms.set('0,0',{c:{q:0,r:0,s:0},born:performance.now()});
+}
+
+let last=performance.now();
+function loop(now){
+  const dt = Math.min(0.05,(now-last)/1000); last=now;
+  if (running && !over) {
+    const t = LV(level);
+    symPct = symmetry();
+    if (symPct > 0.7) {
+      kTimer += dt;
+      if (!lastSymGood) { lastSymGood=true; sSym(); }
+      if (kTimer >= t.K) { score += Math.round(kTimer*10 + symPct*5); endGame(true); }
+    } else {
+      kTimer = Math.max(0, kTimer - dt*2);
+      lastSymGood=false;
+      if (symPct < 0.3 && atoms.size >= t.minA) {
+        lowTimer += dt;
+        if (!lowWarned) { lowWarned=true; sBip(); }
+        if (lowTimer > 3) { score = Math.max(0,score-50); endGame(false); }
+      } else lowTimer = Math.max(0, lowTimer-dt);
+    }
+    dropTimer += dt;
+    const T = t.heat ? Math.max(2.5, t.T - Math.floor(dropTimer/10)*0.5) : t.T;
+    if (dropTimer >= T) { dropTimer=0; if (atoms.size > t.minA/2) dropAtom(); }
+    hud();
+  }
+  // draw
+  ctx.clearRect(0,0,W,H);
+  // faint grid
+  ctx.strokeStyle='rgba(60,72,90,0.12)'; ctx.lineWidth=1;
+  for (const cell of HEX) {
+    const d=hexDist(cell,{q:0,r:0,s:0});
+    if (d>12) continue;
+    const p=hexPix(cell);
+    hexPath(p.x,p.y,hexR*0.92);
+    ctx.stroke();
+  }
+  // atoms
+  const nowMs = performance.now();
+  for (const a of atoms.values()) {
+    const p = hexPix(a.c);
+    const age = Math.min(1,(nowMs-a.born)/300);
+    const r = hexR*0.62*age + 1;
+    const g = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,r*1.6);
+    g.addColorStop(0,'#a7f3d0'); g.addColorStop(0.5,'#34d399'); g.addColorStop(1,'rgba(52,211,153,0)');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.arc(p.x,p.y,r*1.6,0,7); ctx.fill();
+    ctx.fillStyle='#d1fae5';
+    ctx.beginPath(); ctx.arc(p.x,p.y,r*0.5,0,7); ctx.fill();
+  }
+  // symmetry guide: target ring
+  ctx.strokeStyle = symPct>0.7? 'rgba(110,231,183,0.5)':'rgba(248,113,113,0.35)';
+  ctx.lineWidth=2;
+  ctx.setLineDash([6,6]);
+  ctx.beginPath(); ctx.arc(CX,CY,hexR*LV(level).n*0.9,0,7); ctx.stroke();
+  ctx.setLineDash([]);
+  // particles
+  for (let i=particles.length-1;i>=0;i--){
+    const p=particles[i]; p.t+=dt*3;
+    if (p.t>=1){particles.splice(i,1);continue;}
+    ctx.strokeStyle=p.col; ctx.globalAlpha=1-p.t;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r+(p.max-p.r)*p.t,0,7); ctx.stroke();
+    ctx.globalAlpha=1;
+  }
+  requestAnimationFrame(loop);
+}
+function hexPath(x,y,r){
+  ctx.beginPath();
+  for(let i=0;i<6;i++){
+    const a=Math.PI/180*(60*i-30);
+    const px=x+r*Math.cos(a), py=y+r*Math.sin(a);
+    i?ctx.lineTo(px,py):ctx.moveTo(px,py);
+  }
+  ctx.closePath();
+}
+
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect();
+  throwAtom(e.clientX-r.left, e.clientY-r.top);
+});
+document.getElementById('start').onclick = () => {
+  document.getElementById('msg').style.display='none';
+  audio();
+  score=0;
+  startLevel(1);
+};
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
