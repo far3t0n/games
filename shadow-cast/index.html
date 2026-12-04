@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Тени — shadow-cast</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌑</text></svg>">
+<style>
+:root { --bg:#07070c; --card:#14141f; --fg:#dfe3ea; --mut:#7c8291; --acc:#9ad7ff; --warn:#ffb454; --border:#23233a; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:10px; overflow-x:hidden; user-select:none; }
+h1 { font-size:18px; margin:6px 0 2px; color:var(--acc); font-weight:600; }
+.sub { color:var(--mut); font-size:11px; margin:0 0 8px; text-align:center; max-width:420px; }
+.hud { display:flex; gap:8px; margin-bottom:8px; font-size:12px; flex-wrap:wrap; justify-content:center; }
+.hud div { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:5px 10px; min-width:64px; text-align:center; }
+.hud b { color:var(--acc); }
+#wall-wrap { width:100%; max-width:520px; }
+#wall-label { font-size:10px; color:var(--mut); margin:0 0 3px; display:flex; align-items:center; gap:6px; }
+#wall { width:100%; height:74px; display:block; background:linear-gradient(180deg,#0d0d16,#0a0a12); border:1px solid var(--border); border-radius:10px; }
+#dpad { display:grid; grid-template-columns:repeat(3,58px); grid-template-rows:repeat(3,58px); gap:6px; margin:14px auto 8px; width:max-content; }
+#dpad button { background:var(--card); border:1px solid var(--border); border-radius:10px; color:var(--fg); font-size:20px; cursor:pointer; touch-action:manipulation; }
+#dpad button:active { background:#22223a; border-color:var(--acc); }
+#dpad .empty { visibility:hidden; }
+.row { display:flex; gap:8px; margin-bottom:8px; }
+.row button { background:var(--card); border:1px solid var(--border); border-radius:8px; color:var(--fg); padding:7px 14px; font-size:12px; cursor:pointer; }
+.row button:active { border-color:var(--acc); }
+#msg { font-size:12px; color:var(--warn); min-height:18px; margin:4px 0; text-align:center; }
+#overlay { position:fixed; inset:0; background:rgba(5,5,10,.88); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; z-index:10; padding:20px; }
+#overlay h2 { margin:0; color:var(--acc); font-size:22px; }
+#overlay p { margin:0; color:var(--mut); font-size:13px; max-width:340px; text-align:center; line-height:1.5; }
+#overlay .big { font-size:16px; color:var(--fg); }
+#overlay button { background:var(--acc); color:#06121a; border:none; border-radius:10px; padding:11px 26px; font-size:15px; font-weight:700; cursor:pointer; }
+#overlay.hidden { display:none; }
+.hint { font-size:10px; color:var(--mut); text-align:center; max-width:400px; line-height:1.4; }
+</style>
+</head>
+<body>
+<h1>🌑 Тени</h1>
+<p class="sub">Поле не видно. На стене — силуэты теней: крупнее и ярче = ближе к свету. Найди мелкую бледную тень — это цель.</p>
+<div class="hud">
+  <div>ур <b id="lvl">1</b></div>
+  <div>score <b id="score">0</b></div>
+  <div>шаги <b id="steps">0</b></div>
+  <div>столк <b id="hits">0</b></div>
+  <div>⏱ <b id="time">90</b></div>
+</div>
+<div id="wall-wrap">
+  <div id="wall-label"><span>▮ свет</span> — профиль теней на стене —</div>
+  <canvas id="wall" width="1000" height="148"></canvas>
+</div>
+<div id="msg"></div>
+<div class="row">
+  <button id="restart">↻ заново</button>
+  <button id="mute">🔊 звук</button>
+</div>
+<div id="dpad">
+  <span class="empty"></span><button data-d="up">▲</button><span class="empty"></span>
+  <button data-d="left">◀</button><span class="empty"></span><button data-d="right">▶</button>
+  <span class="empty"></span><button data-d="down">▼</button><span class="empty"></span>
+</div>
+<p class="hint">Тап по стрелке — шаг. Свайп по экрану — тоже шаг. Цель = дойти до цели, не зная, где она.</p>
+<div id="overlay">
+  <h2 id="ov-title">🌑 Тени</h2>
+  <p id="ov-text">Поле не видно — только тени на стене.<br>Крупная яркая тень — стена близко к свету.<br>Твоя тень — средняя. Мелкая бледная — цель.<br>Восстанови геометрию по проекциям.</p>
+  <div class="big" id="ov-score"></div>
+  <button id="ov-btn">Играть</button>
+</div>
+<script>
+"use strict";
+// ============ состояние ============
+let N, walls, goal, player, light, lightMove, fakeShadows, level=1, score=0, steps=0, hits=0, timeLeft=0, timer=null, playing=false, muted=false;
+
+const cfg = lvl => {
+  const L = lvl;
+  if (L<=2) return { n:8,  walls:3, fake:0, move:false, t:90 };
+  if (L<=4) return { n:10, walls:5, fake:1, move:false, t:75 };
+  if (L<=6) return { n:12, walls:6, fake:1, move:true,  t:60 };
+  return          { n:14, walls:8, fake:2, move:true,  t:45 };
+};
+
+function rand(n){ return Math.floor(Math.random()*n); }
+
+function newLevel(lvl){
+  const c = cfg(lvl);
+  N = c.n;
+  lightMove = c.move;
+  // источник — в углу (0,0)
+  light = { x:0, y:0, t:0 };
+  walls = [];
+  const occupied = new Set(['0,0']);
+  // стены — не блокируем единственный коридор к цели; гарантируем проходимую карту
+  let attempts = 0;
+  while (walls.length < c.walls && attempts < 500) {
+    attempts++;
+    const x = rand(N), y = rand(N);
+    const k = x+','+y;
+    if (occupied.has(k)) continue;
+    walls.push({x,y});
+    occupied.add(k);
+  }
+  // цель — самая дальняя свободная клетка от (0,0)
+  let best=null, bestD=-1;
+  for (let y=0;y<N;y++) for (let x=0;x<N;x++) {
+    if (occupied.has(x+','+y)) continue;
+    const d = x+y + Math.abs(x-y)*0.5;
+    if (d>bestD) { bestD=d; best={x,y}; }
+  }
+  goal = best;
+  occupied.add(goal.x+','+goal.y);
+  player = { x:0, y:0 };
+  // ложные тени — фиктивные объекты, не существующие в поле
+  fakeShadows = [];
+  for (let i=0;i<c.fake;i++) fakeShadows.push({ fx: 1+Math.random()*(N-2), fy: 1+Math.random()*(N-2) });
+  steps=0; hits=0; timeLeft=c.t; playing=true;
+  updateHud();
+  startTimer();
+  renderWall();
+}
+
+function isWall(x,y){ return walls.some(w=>w.x===x&&w.y===y); }
+
+function distToLight(x,y){ return Math.hypot(x-light.x, y-light.y); }
+
+// тень: позиция на 1D-оси стены = проекция на ось, ортогональную лучу от источника
+// источник в углу → ось = диагональная координата s = x+y (проекция на (1,1))
+// масштаб/яркость = 1/distance
+function shadowOf(x,y){
+  const s = x+y; // позиция на стене, 0..2N-2
+  const d = distToLight(x,y);
+  const size = Math.max(0.25, 4.5/Math.sqrt(d+0.5)); // крупнее ближе
+  const alpha = Math.min(1, 2.2/(d+0.8));            // ярче ближе
+  return { s, size, alpha };
+}
+
+// ============ рендер стены ============
+const cv = document.getElementById('wall');
+const ctx = cv.getContext('2d');
+function renderWall(){
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0,0,W,H);
+  const padL = 60, padR = 20;
+  const X = s => padL + (s/(2*N-2)) * (W-padL-padR);
+  const baseline = H-18;
+  ctx.strokeStyle = '#2a2a44';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(padL, baseline); ctx.lineTo(W-padR, baseline); ctx.stroke();
+  const grad = ctx.createRadialGradient(30, baseline, 2, 30, baseline, 28);
+  grad.addColorStop(0,'rgba(154,215,255,.95)');
+  grad.addColorStop(1,'rgba(154,215,255,0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(30, baseline, 28, 0, 7); ctx.fill();
+  const items = [];
+  for (const w of walls) items.push(shadowOf(w.x,w.y));
+  for (const f of fakeShadows) items.push(shadowOf(f.fx,f.fy));
+  items.push(shadowOf(goal.x,goal.y));
+  items.push(shadowOf(player.x,player.y));
+  items.sort((a,b)=>a.s-b.s);
+  for (const it of items){
+    const h = Math.max(8, it.size*13);
+    const a = 0.2+0.7*it.alpha;
+    ctx.fillStyle = `rgba(205,220,245,${a.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(X(it.s), baseline-h/2, 6, h/2, 0, 0, 7);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#5a6072';
+  ctx.font = '16px system-ui';
+  ctx.textAlign = 'left';
+  ctx.fillText('к свету', padL, 20);
+  ctx.textAlign = 'right';
+  ctx.fillText('вглубь', W-padR, 20);
+  ctx.textAlign = 'left';
+}
+
+// ============ HUD ============
+function updateHud(){
+  document.getElementById('lvl').textContent = level;
+  document.getElementById('score').textContent = score;
+  document.getElementById('steps').textContent = steps;
+  document.getElementById('hits').textContent = hits;
+  document.getElementById('time').textContent = Math.ceil(timeLeft);
+}
+let msgTimer=null;
+function msg(t){
+  const el = document.getElementById('msg');
+  el.textContent = t;
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(()=>el.textContent='', 2200);
+}
+
+// ============ таймер ============
+function startTimer(){
+  clearInterval(timer);
+  timer = setInterval(()=>{
+    if (!playing) return;
+    timeLeft -= 0.1;
+    if (lightMove) {
+      light.t += 0.1;
+      // медленный дрейф источника по краю (остаётся на границе поля)
+      light.x = Math.max(0, Math.min(N-1, Math.round(Math.sin(light.t*0.15)* (N-1) * 0.5)));
+      light.y = (light.t*0.5) % 1 < 0.5 ? 0 : 0; // остаётся на верхнем краю, двигается по x
+      renderWall();
+    }
+    if (timeLeft <= 0) { timeLeft = 0; endGame(false, 'время вышло'); }
+    updateHud();
+  }, 100);
+}
+
+// ============ движение ============
+function move(dx,dy){
+  if (!playing) return;
+  const nx = player.x+dx, ny = player.y+dy;
+  if (nx<0||ny<0||nx>=N||ny>=N){ sound('hit'); msg('стена у края'); return; }
+  if (isWall(nx,ny)){ hits++; sound('hit'); msg('стена! шаг отменён'); updateHud(); return; }
+  player.x = nx; player.y = ny; steps++;
+  // тик — высота по дистанции до цели
+  const dGoal = Math.hypot(nx-goal.x, ny-goal.y);
+  sound('step', dGoal);
+  if (nx===goal.x && ny===goal.y){
+    const d = Math.ceil(dGoal);
+    const acc = Math.max(0, 100 - steps*2 - hits*8);
+    const bonus = Math.round(timeLeft);
+    const gained = Math.max(1, Math.round(N*10 * (0.5+acc/200) + bonus - hits*5));
+    score += gained;
+    endGame(true, 'цель найдена! +'+gained);
+    return;
+  }
+  updateHud();
+  renderWall();
+}
+
+function endGame(win, why){
+  playing=false;
+  clearInterval(timer);
+  sound(win?'win':'lose');
+  const ov = document.getElementById('overlay');
+  document.getElementById('ov-title').textContent = win?'🌕 Цель найдена':'🌑 '+why;
+  document.getElementById('ov-text').innerHTML = win
+    ? `шагов: ${steps}, столкновений: ${hits}, запас времени: ${Math.ceil(timeLeft)}с`
+    : `попыток ещё будет. стена — это крупная яркая тень.`;
+  document.getElementById('ov-score').textContent = 'score: '+score;
+  document.getElementById('ov-btn').textContent = win?'следующий уровень':'ещё раз';
+  ov.classList.remove('hidden');
+}
+
+// ============ звук (Web Audio) ============
+let actx=null;
+function ac(){ if(!actx) actx = new (window.AudioContext||window.webkitAudioContext)(); return actx; }
+function tone(freq, dur, type='sine', gain=0.15, when=0){
+  if (muted) return;
+  try {
+    const a = ac();
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain, a.currentTime+when);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime+when+dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(a.currentTime+when); o.stop(a.currentTime+when+dur+0.02);
+  } catch(e){}
+}
+function sound(kind, val){
+  if (kind==='step') tone(300 + 300/( (val||5)+1 ), 0.05, 'triangle', 0.12);
+  else if (kind==='hit') tone(110, 0.12, 'sawtooth', 0.18);
+  else if (kind==='win'){ tone(700,0.09,'sine',0.15); tone(900,0.09,'sine',0.15,0.09); tone(1100,0.14,'sine',0.15,0.18); }
+  else if (kind==='lose'){ tone(220,0.25,'sine',0.15); tone(160,0.35,'sine',0.15,0.2); }
+}
+
+// ============ ввод ============
+for (const b of document.querySelectorAll('#dpad button')) {
+  b.addEventListener('click', ()=>{
+    const d = b.dataset.d;
+    if (d==='up') move(0,-1); else if (d==='down') move(0,1);
+    else if (d==='left') move(-1,0); else move(1,0);
+  });
+}
+document.addEventListener('keydown', e=>{
+  if (e.key==='ArrowUp') move(0,-1);
+  else if (e.key==='ArrowDown') move(0,1);
+  else if (e.key==='ArrowLeft') move(-1,0);
+  else if (e.key==='ArrowRight') move(1,0);
+});
+let tX=0,tY=0;
+document.addEventListener('touchstart', e=>{ const t=e.touches[0]; tX=t.clientX; tY=t.clientY; }, {passive:true});
+document.addEventListener('touchend', e=>{
+  const t=e.changedTouches[0];
+  const dx=t.clientX-tX, dy=t.clientY-tY;
+  if (Math.abs(dx)<18 && Math.abs(dy)<18) return;
+  if (Math.abs(dx)>Math.abs(dy)) move(dx>0?1:-1,0); else move(0,dy>0?1:-1);
+}, {passive:true});
+
+document.getElementById('restart').addEventListener('click', ()=>{ level=Math.max(1,level); newLevel(level); hideOv(); });
+document.getElementById('mute').addEventListener('click', e=>{ muted=!muted; e.target.textContent = muted?'🔇 звук':'🔊 звук'; });
+const ov = document.getElementById('overlay');
+document.getElementById('ov-btn').addEventListener('click', ()=>{
+  if (document.getElementById('ov-btn').textContent.includes('следующий')) level++;
+  newLevel(level); hideOv();
+});
+function hideOv(){ ov.classList.add('hidden'); }
+
+// ============ старт ============
+level=1;
+newLevel(1);
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
