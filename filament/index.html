@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>🧵 Нить — filament</title>
+<style>
+:root { --bg:#0a0c12; --panel:#12151f; --accent:#5eead4; --accent2:#f472b6; --warn:#facc15; --text:#e2e8f0; --dim:#64748b; }
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; overflow:hidden; touch-action:none; }
+#hud { position:fixed; top:0; left:0; right:0; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; font-size:14px; z-index:5; background:linear-gradient(180deg, rgba(10,12,18,.9), transparent); pointer-events:none; }
+#hud b { color:var(--accent); }
+#time { color:var(--warn); }
+#anchor-hint { position:fixed; bottom:12px; left:0; right:0; text-align:center; font-size:12px; color:var(--dim); z-index:5; pointer-events:none; }
+canvas { display:block; width:100vw; height:100vh; }
+#overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:rgba(10,12,18,.9); z-index:10; text-align:center; padding:24px; }
+#overlay h1 { font-size:28px; margin-bottom:12px; color:var(--accent); }
+#overlay p { font-size:14px; color:var(--dim); max-width:360px; line-height:1.55; margin-bottom:18px; }
+#overlay button { background:var(--accent); color:#0a0c12; border:none; padding:12px 36px; font-size:16px; font-weight:700; border-radius:24px; cursor:pointer; }
+#overlay button:active { transform:scale(.96); }
+#final { font-size:20px; color:var(--warn); margin-bottom:10px; display:none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>ур. <b id="lvl">1</b></span>
+  <span id="time">90</span>
+  <span>буи <b id="buoys">0</b>/<b id="buoysT">3</b></span>
+  <span>счёт <b id="score">0</b></span>
+</div>
+<div id="anchor-hint">удерживай палец — нить тянется к якорю</div>
+<canvas id="cv"></canvas>
+<div id="overlay">
+  <h1>🧵 Нить</h1>
+  <div id="final"></div>
+  <p>Живая нить из сегментов. Удерживай палец — ближайший сегмент тянется к якорю.
+  Заделай нить <b>сквозь каждый буёв по порядку</b> (1→2→3). Не правильная цель — штраф и сброс.</p>
+  <button id="start">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+'use strict';
+// ---------- state ----------
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const hud = { lvl: byId('lvl'), time: byId('time'), buoys: byId('buoys'), buoysT: byId('buoysT'), score: byId('score') };
+const overlay = byId('overlay'), finalEl = byId('final'), startBtn = byId('start');
+function byId(id){ return document.getElementById(id); }
+
+let W=0, H=0, DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- audio ----------
+let AC=null;
+function audio(){ if(!AC){ AC = new (window.AudioContext||window.webkitAudioContext)(); } if(AC.state==='suspended') AC.resume(); return AC; }
+function tone(freq, dur, type='sine', gain=0.15, slideTo=null){
+  if(!AC) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = freq;
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, AC.currentTime+dur);
+  g.gain.setValueAtTime(gain, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(); o.stop(AC.currentTime+dur);
+}
+function arpeggio(freqs, step=0.09){ freqs.forEach((f,i)=> setTimeout(()=>tone(f,0.18,'triangle',0.18), i*step*1000)); }
+let tensionGain=null, tensionOsc=null;
+
+// ---------- game ----------
+let segs=[], buoys=[], state='menu', score=0, level=1, timeLeft=90, lastTickSec=0;
+let anchor={x:0,y:0,active:false};
+let target=0; // index of next buoy to thread
+let lastTs=0, levelStart=0, penalty=0;
+let noiseAcc=0;
+
+const LEVELS = [
+  { segs:40, buoys:3, r:30, time:90, slip:0, noise:0 },
+  { segs:42, buoys:3, r:28, time:85, slip:0, noise:0 },
+  { segs:50, buoys:4, r:25, time:75, slip:0, noise:0 },
+  { segs:52, buoys:4, r:24, time:70, slip:0, noise:0 },
+  { segs:55, buoys:4, r:22, time:60, slip:0.9, noise:0 },
+  { segs:57, buoys:4, r:22, time:60, slip:1.1, noise:0 },
+  { segs:60, buoys:5, r:20, time:45, slip:1, noise:0.5 },
+  { segs:60, buoys:5, r:20, time:45, slip:1.1, noise:1.0 },
+];
+function lvlCfg(l){ return LEVELS[Math.min(l-1, LEVELS.length-1)]; }
+
+function newLevel(l){
+  const cfg = lvlCfg(l);
+  target = 0; penalty = 0;
+  // spawn buoy positions: spread on a rough circle, keep away from edges
+  const cx=W/2, cy=H/2+20;
+  const R=Math.min(W,H)*0.32;
+  buoys = [];
+  for(let i=0;i<cfg.buoys;i++){
+    const a = -Math.PI/2 + i*2*Math.PI/cfg.buoys + (Math.random()*0.5-0.25);
+    buoys.push({ x:cx+Math.cos(a)*R, y:cy+Math.sin(a)*R*0.8, r:cfg.r, done:false, flash:0, slip:cfg.slip });
+  }
+  // spawn thread: horizontal zigzag near top-center
+  segs = [];
+  const sx=W/2, sy=H*0.18, step=6;
+  for(let i=0;i<cfg.segs;i++){
+    segs.push({ x:sx+(i%5-2)*14, y:sy+(i/5|0)*6, vx:0, vy:0 });
+  }
+  timeLeft = cfg.time;
+  lastTickSec = timeLeft;
+  levelStart = performance.now();
+  state='play';
+  updateHud();
+}
+
+function updateHud(){
+  hud.lvl.textContent = level;
+  hud.time.textContent = Math.ceil(timeLeft);
+  hud.buoys.textContent = target;
+  hud.buoysT.textContent = buoys.length;
+  hud.score.textContent = score;
+}
+
+// ---------- physics ----------
+function step(dt){
+  const cfg = lvlCfg(level);
+  const N = segs.length;
+  const rest = 6; // rest length
+  // anchor: find nearest segment, pull it
+  let nearest = -1, nd = 1e9;
+  if(anchor.active){
+    for(let i=0;i<N;i++){
+      const dx=segs[i].x-anchor.x, dy=segs[i].y-anchor.y, d=dx*dx+dy*dy;
+      if(d<nd){ nd=d; nearest=i; }
+    }
+  }
+  let closePairs=0;
+  for(let i=0;i<N;i++){
+    const s=segs[i];
+    // spring to neighbors
+    if(i>0){
+      const p=segs[i-1], dx=p.x-s.x, dy=p.y-s.y, d=Math.hypot(dx,dy)||0.001;
+      const f=(d-rest)*0.14/d;
+      s.vx+=dx*f; s.vy+=dy*f;
+    }
+    if(i<N-1){
+      const q=segs[i+1], dx=q.x-s.x, dy=q.y-s.y, d=Math.hypot(dx,dy)||0.001;
+      const f=(d-rest)*0.14/d;
+      s.vx+=dx*f; s.vy+=dy*f;
+    }
+    // self repulsion (1/d^2), sample stride for perf
+    for(let j=Math.max(0,i-24); j<=Math.min(N-1,i+24); j+=2){
+      if(j===i) continue;
+      const o=segs[j], dx=s.x-o.x, dy=s.y-o.y, d2=dx*dx+dy*dy;
+      if(d2<900 && d2>0.5){
+        const d=Math.sqrt(d2);
+        const f=Math.min(2.2, 260/d2);
+        s.vx+=dx/d*f; s.vy+=dy/d*f;
+        if(d<rest*1.4) closePairs++;
+      }
+    }
+    // anchor pull
+    if(nearest===i && anchor.active){
+      const dx=anchor.x-s.x, dy=anchor.y-s.y, d=Math.hypot(dx,dy)||0.001;
+      const f=Math.min(6, 900/d)/ (d>1? d*0.5 : 1) * 0.6;
+      s.vx+=dx/d*f* d; s.vy+=dy/d*f* d;
+    }
+    // noise
+    if(cfg.noise>0){
+      s.vx+=(Math.random()-0.5)*cfg.noise*2;
+      s.vy+=(Math.random()-0.5)*cfg.noise*2;
+    }
+    // damp
+    s.vx*=0.92; s.vy*=0.92;
+    s.x+=s.vx; s.y+=s.vy;
+    // bounds
+    if(s.x<8){s.x=8;s.vx*=-0.4} if(s.x>W-8){s.x=W-8;s.vx*=-0.4}
+    if(s.y<8){s.y=8;s.vy*=-0.4} if(s.y>H-8){s.y=H-8;s.vy*=-0.4}
+  }
+  // repulsion hum
+  if(AC){
+    if(!tensionOsc){
+      tensionOsc = AC.createOscillator();
+      tensionGain = AC.createGain(); tensionGain.gain.value = 0.0001;
+      tensionOsc.type='sine'; tensionOsc.connect(tensionGain); tensionGain.connect(AC.destination);
+      tensionOsc.start();
+    }
+    tensionOsc.frequency.setTargetAtTime(60+closePairs*2, AC.currentTime, 0.15);
+    tensionGain.gain.setTargetAtTime(Math.min(0.03, closePairs*0.002), AC.currentTime, 0.2);
+  }
+
+  // thread-through detection: any segment passing through a buoy ring
+  let won=false;
+  for(let bi=0; bi<buoys.length; bi++){
+    if(won) break;
+    const bu=buoys[bi];
+    if(bu.done) continue;
+    for(let i=1;i<N;i++){
+      const a=segs[i-1], c=segs[i];
+      const dx=c.x-a.x, dy=c.y-a.y, len=Math.hypot(dx,dy)||0.001;
+      const px=a.x-bu.x, py=a.y-bu.y;
+      const t=Math.max(0,Math.min(1, -(px*dx+py*dy)/(len*len)));
+      const qx=a.x+dx*t-bu.x, qy=a.y+dy*t-bu.y;
+      const d=Math.hypot(qx,qy);
+      if(d < bu.r*0.6){
+        if(bi===target){
+          bu.done=true; bu.flash=1; target++;
+          score += 50;
+          tone(800,0.05,'square',0.2);
+          if(target>=buoys.length){
+            const tUsed=(performance.now()-levelStart)/1000;
+            const bonus = tUsed<20 ? 2 : 1;
+            score += Math.round(100*bonus) - penalty;
+            if(score<0) score=0;
+            arpeggio([600,800,1000,1400],0.1);
+            state='levelwin';
+            finalEl.textContent = `Уровень ${level}! +${Math.round(100*bonus)}`;
+            showOverlay();
+            won=true;
+            setTimeout(()=>{ level++; newLevel(level); hideOverlay(); }, 1600);
+          }
+        } else {
+          penalty += 25;
+          score = Math.max(0, score-25);
+          buoys.forEach((bb,bj)=>{ if(bj>target) bb.done=false; });
+          bu.flash=1;
+          tone(150,0.12,'sawtooth',0.25);
+        }
+        break;
+      }
+    }
+  }
+  // flashes decay
+  buoys.forEach(b=>b.flash=Math.max(0,b.flash-0.03));
+}
+
+// ---------- render ----------
+function draw(){
+  ctx.fillStyle='#0a0c12'; ctx.fillRect(0,0,W,H);
+  // buoys
+  for(let i=0;i<buoys.length;i++){
+    const b=buoys[i];
+    const next = i===target;
+    ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,7);
+    ctx.strokeStyle = b.done ? '#5eead4' : next ? '#f472b6' : '#2a3244';
+    ctx.lineWidth = next ? 4 : 2.5;
+    ctx.globalAlpha = b.flash>0 ? 1 : (b.done?0.9:0.8);
+    ctx.stroke();
+    ctx.globalAlpha=1;
+    ctx.fillStyle = b.done ? '#5eead4' : (next ? '#f472b6' : '#64748b');
+    ctx.font='bold 13px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(String(i+1), b.x, b.y);
+    if(next){ // pulsing halo
+      const p=(performance.now()/400)%1;
+      ctx.beginPath(); ctx.arc(b.x,b.y,b.r+6+p*8,0,7);
+      ctx.strokeStyle='rgba(244,114,182,'+(0.35*(1-p))+')'; ctx.lineWidth=1.5; ctx.stroke();
+    }
+  }
+  // thread
+  ctx.beginPath();
+  ctx.moveTo(segs[0].x, segs[0].y);
+  for(let i=1;i<segs.length;i++) ctx.lineTo(segs[i].x, segs[i].y);
+  ctx.strokeStyle='#5eead4'; ctx.lineWidth=2; ctx.lineJoin='round';
+  ctx.shadowColor='#5eead4'; ctx.shadowBlur=6;
+  ctx.stroke(); ctx.shadowBlur=0;
+  // head glow
+  ctx.beginPath(); ctx.arc(segs[segs.length-1].x, segs[segs.length-1].y,4,0,7);
+  ctx.fillStyle='#fff'; ctx.fill();
+  // anchor
+  if(anchor.active){
+    ctx.beginPath(); ctx.arc(anchor.x,anchor.y,10,0,7);
+    ctx.strokeStyle='#facc15'; ctx.lineWidth=2; ctx.stroke();
+    ctx.beginPath(); ctx.arc(anchor.x,anchor.y,3,0,7); ctx.fillStyle='#facc15'; ctx.fill();
+  }
+}
+
+// ---------- loop ----------
+function loop(ts){
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (ts-lastTs)/1000||0.016); lastTs=ts;
+  if(state==='play'){
+    // fixed sub-steps for stability
+    step(dt);
+    timeLeft -= dt;
+    const s = Math.ceil(timeLeft);
+    if(s!==lastTickSec){ lastTickSec=s; if(s<=10 && s>0) tone(1000,0.02,'sine',0.1); }
+    if(timeLeft<=0){
+      state='over';
+      finalEl.textContent = `Время! Счёт: ${score}`;
+      showOverlay();
+      tone(200,0.4,'sawtooth',0.2,80);
+    }
+    updateHud();
+  }
+  draw();
+}
+requestAnimationFrame(loop);
+
+function showOverlay(){ overlay.style.display='flex'; }
+function hideOverlay(){ overlay.style.display='none'; }
+
+startBtn.addEventListener('click', ()=>{
+  audio(); score=0; level=1;
+  newLevel(1); hideOverlay();
+  startBtn.textContent='Заново';
+});
+
+// ---------- input (touch + mouse) ----------
+function pos(e){
+  if(e.touches && e.touches.length) return {x:e.touches[0].clientX, y:e.touches[0].clientY};
+  return {x:e.clientX, y:e.clientY};
+}
+cv.addEventListener('touchstart', e=>{ e.preventDefault(); const p=pos(e); anchor.x=p.x; anchor.y=p.y; anchor.active=true; },{passive:false});
+cv.addEventListener('touchmove', e=>{ e.preventDefault(); const p=pos(e); anchor.x=p.x; anchor.y=p.y; },{passive:false});
+cv.addEventListener('touchend', e=>{ e.preventDefault(); anchor.active=false; },{passive:false});
+cv.addEventListener('mousedown', e=>{ anchor.x=e.clientX; anchor.y=e.clientY; anchor.active=true; });
+cv.addEventListener('mousemove', e=>{ if(anchor.active){ anchor.x=e.clientX; anchor.y=e.clientY; } });
+window.addEventListener('mouseup', ()=>{ anchor.active=false; });
+</script>
+</body>
+</html>
