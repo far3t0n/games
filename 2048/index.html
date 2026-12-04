@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>2048</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎮</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+html,body { height:100%; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:22px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:420px; width:100%; }
+.top { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:8px; }
+.score-box { background:#0f0f1a; border-radius:8px; padding:6px 14px; text-align:center; min-width:64px; }
+.score-box .label { font-size:11px; color:#888; text-transform:uppercase; letter-spacing:1px; }
+.score-box .val { font-size:20px; color:var(--acc); font-weight:bold; }
+.btn { padding:10px 16px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:15px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.96); }
+.board-wrap { position:relative; width:100%; }
+.board { position:relative; width:100%; aspect-ratio:1; background:#0f0f1a; border-radius:10px; overflow:hidden; }
+.cell { position:absolute; background:#16162a; border-radius:6px; }
+.tile { position:absolute; display:flex; align-items:center; justify-content:center; border-radius:6px; font-weight:bold; transition:left 0.12s ease, top 0.12s ease; will-change:left,top; z-index:2; }
+.tile.new { animation:pop 0.15s ease; }
+.tile.merge { animation:bump 0.16s ease; z-index:3; }
+@keyframes pop { 0%{transform:scale(0.4);opacity:0.2} 100%{transform:scale(1);opacity:1} }
+@keyframes bump { 0%{transform:scale(1)} 45%{transform:scale(1.18)} 100%{transform:scale(1)} }
+.t2   { background:#3a3a5e; color:#cfcfe8; }
+.t4   { background:#4a4a7e; color:#dcdcf0; }
+.t8   { background:#6a5acd; color:#fff; }
+.t16  { background:#7b68ee; color:#fff; }
+.t32  { background:#9370db; color:#fff; }
+.t64  { background:#a855f7; color:#fff; }
+.t128 { background:#c026d3; color:#fff; }
+.t256 { background:#db2777; color:#fff; }
+.t512 { background:#e11d48; color:#fff; }
+.t1024{ background:#f97316; color:#fff; }
+.t2048{ background:#00ff88; color:#0a0a0f; box-shadow:0 0 18px #00ff8890; }
+.tbig { background:#facc15; color:#0a0a0f; }
+.overlay { position:absolute; inset:0; background:rgba(10,10,15,0.88); display:flex; flex-direction:column; align-items:center; justify-content:center; border-radius:10px; z-index:10; gap:6px; }
+.overlay h2 { font-size:30px; margin-bottom:10px; color:var(--acc); }
+.overlay.hidden { display:none; }
+.hint { text-align:center; font-size:12px; color:#666; margin-top:10px; }
+</style>
+</head>
+<body>
+<h1>2048</h1>
+<div class="game">
+  <div class="top">
+    <div class="score-box"><div class="label">Счёт</div><div class="val" id="score">0</div></div>
+    <div class="score-box"><div class="label">Рекорд</div><div class="val" id="best">0</div></div>
+    <button class="btn" id="restart">Заново</button>
+  </div>
+  <div class="board-wrap">
+    <div class="board" id="board"></div>
+    <div class="overlay" id="overlay">
+      <h2 id="ov-title">2048</h2>
+      <button class="btn" id="ov-btn">Играть</button>
+    </div>
+  </div>
+  <div class="hint">Свайпы / стрелки</div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function(){
+"use strict";
+const N=4;
+const boardEl=document.getElementById('board');
+const scoreEl=document.getElementById('score');
+const bestEl=document.getElementById('best');
+const overlay=document.getElementById('overlay');
+const ovTitle=document.getElementById('ov-title');
+const ovBtn=document.getElementById('ov-btn');
+const restartBtn=document.getElementById('restart');
+
+let grid=[];
+let tileSeq=0;
+let score=0;
+let best=parseInt(localStorage.getItem('2048_best')||'0',10);
+let over=false;
+let started=false;
+let won=false;
+let afterWin=false;
+
+bestEl.textContent=best;
+
+for(let i=0;i<N*N;i++){
+  const c=document.createElement('div');
+  c.className='cell';
+  boardEl.appendChild(c);
+}
+
+function metrics(){
+  const size=boardEl.clientWidth;
+  const gap=Math.round(size*0.03);
+  const cell=(size-gap*(N+1))/N;
+  return {size,gap,cell};
+}
+function layoutCells(){
+  const m=metrics();
+  boardEl.querySelectorAll('.cell').forEach((c,i)=>{
+    const x=i%N, y=Math.floor(i/N);
+    c.style.left=(m.gap+x*(m.cell+m.gap))+'px';
+    c.style.top=(m.gap+y*(m.cell+m.gap))+'px';
+    c.style.width=m.cell+'px'; c.style.height=m.cell+'px';
+  });
+}
+
+function emptyGrid(){
+  return Array.from({length:N},()=>Array(N).fill(null));
+}
+
+function addRandom(){
+  const empt=[];
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++) if(!grid[y][x]) empt.push({x,y});
+  if(!empt.length) return;
+  const p=empt[Math.floor(Math.random()*empt.length)];
+  const v=Math.random()<0.9?2:4;
+  grid[p.y][p.x]={v,x:p.x,y:p.y,id:++tileSeq,isNew:true,isMerge:false};
+}
+
+function canMove(){
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++){
+    const t=grid[y][x];
+    if(!t) return true;
+    if(x+1<N){ const r=grid[y][x+1]; if(r&&r.v===t.v) return true; }
+    if(y+1<N){ const d=grid[y+1][x]; if(d&&d.v===t.v) return true; }
+  }
+  return false;
+}
+
+function render(){
+  const m=metrics();
+  const ids=new Set();
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++){
+    const t=grid[y][x];
+    if(t) ids.add(t.id);
+  }
+  boardEl.querySelectorAll('.tile').forEach(el=>{
+    if(!ids.has(parseInt(el.dataset.id))) el.remove();
+  });
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++){
+    const t=grid[y][x];
+    if(!t) continue;
+    let el=boardEl.querySelector('.tile[data-id="'+t.id+'"]');
+    if(!el){
+      el=document.createElement('div');
+      el.className='tile';
+      el.dataset.id=t.id;
+      boardEl.appendChild(el);
+    }
+    el.style.left=(m.gap+t.x*(m.cell+m.gap))+'px';
+    el.style.top=(m.gap+t.y*(m.cell+m.gap))+'px';
+    el.style.width=m.cell+'px';
+    el.style.height=m.cell+'px';
+    const cls=t.v>=4096?'tbig':'t'+t.v;
+    el.className='tile '+cls+(t.isNew?' new':'')+(t.isMerge?' merge':'');
+    el.style.fontSize=(m.cell*(t.v<100?0.42:t.v<1000?0.36:t.v<10000?0.3:0.24))+'px';
+    el.textContent=t.v;
+  }
+}
+
+function updateScore(gained){
+  score+=gained;
+  scoreEl.textContent=score;
+  if(score>best){
+    best=score;
+    bestEl.textContent=best;
+    localStorage.setItem('2048_best',String(best));
+  }
+}
+
+// Column-based move: extract lines, compress+merge, write back
+function doMove(dx,dy){
+  if(over||afterWin||!started) return;
+  
+  const isHorizontal = dx!==0;
+  const forward = (dx===1||dy===1); // moving right/down
+  let moved=false, gained=0;
+  const next=emptyGrid();
+  
+  for(let line=0;line<N;line++){
+    // Extract tiles along this line in order from the leading edge
+    const tiles=[];
+    for(let i=0;i<N;i++){
+      const x = isHorizontal ? i : line;
+      const y = isHorizontal ? line : i;
+      const t=grid[y][x];
+      if(t) tiles.push(t);
+    }
+    
+    // If moving forward (right/down), reverse so we process from the leading edge
+    if(forward) tiles.reverse();
+    
+    // Compress and merge
+    const result=[];
+    for(let i=0;i<tiles.length;i++){
+      const t=tiles[i];
+      if(i+1<tiles.length && tiles[i+1].v===t.v){
+        // Merge with next tile
+        const merged={
+          v:t.v*2,
+          x:0, y:0,
+          id:t.id,
+          isNew:false,
+          isMerge:true
+        };
+        result.push(merged);
+        gained+=merged.v;
+        moved=true;
+        i++; // skip the merged tile
+      } else {
+        result.push(t);
+      }
+    }
+    
+    // Write back
+    for(let i=0;i<result.length;i++){
+      const t=result[i];
+      const pos = forward ? (N-1-i) : i;
+      const x = isHorizontal ? pos : line;
+      const y = isHorizontal ? line : pos;
+      t.x=x; t.y=y;
+      next[y][x]=t;
+      if(t.x!==(isHorizontal?i:line) || t.y!==(isHorizontal?line:i)){
+        moved=true;
+      }
+    }
+  }
+  
+  if(!moved) return;
+  
+  grid=next;
+  updateScore(gained);
+  addRandom();
+  render();
+  checkEnd();
+}
+
+function checkEnd(){
+  if(!won){
+    for(let y=0;y<N;y++)for(let x=0;x<N;x++){
+      const t=grid[y][x];
+      if(t && t.v>=2048){
+        won=true;
+        afterWin=true;
+        showOverlay('🎉 2048!','Продолжить');
+        return;
+      }
+    }
+  }
+  if(!over && !afterWin && !canMove()){
+    over=true;
+    showOverlay('Игра окончена','Заново');
+  }
+}
+
+function showOverlay(title,btn){
+  ovTitle.textContent=title;
+  ovBtn.textContent=btn;
+  overlay.classList.remove('hidden');
+}
+function hideOverlay(){
+  overlay.classList.add('hidden');
+}
+
+function start(){
+  grid=emptyGrid();
+  score=0;
+  scoreEl.textContent='0';
+  over=false;
+  won=false;
+  afterWin=false;
+  started=true;
+  addRandom();
+  addRandom();
+  hideOverlay();
+  render();
+}
+
+ovBtn.addEventListener('click',()=>{
+  if(over || !started) start();
+  else { afterWin=false; hideOverlay(); }
+});
+restartBtn.addEventListener('click',start);
+
+document.addEventListener('keydown',(e)=>{
+  if(!started) return;
+  const k=e.key;
+  if(k==='ArrowLeft') doMove(-1,0);
+  else if(k==='ArrowRight') doMove(1,0);
+  else if(k==='ArrowUp') doMove(0,-1);
+  else if(k==='ArrowDown') doMove(0,1);
+});
+
+let tx0=0,ty0=0,tracking=false;
+document.addEventListener('touchstart',(e)=>{
+  if(!started) return;
+  const t=e.touches[0];
+  tx0=t.clientX; ty0=t.clientY;
+  tracking=true;
+},{passive:true});
+
+document.addEventListener('touchend',(e)=>{
+  if(!tracking) return;
+  tracking=false;
+  const t=e.changedTouches[0];
+  const dx=t.clientX-tx0, dy=t.clientY-ty0;
+  const ax=Math.abs(dx), ay=Math.abs(dy);
+  if(Math.max(ax,ay)<24) return;
+  if(ax>ay) doMove(dx>0?1:-1,0);
+  else doMove(0,dy>0?1:-1);
+});
+
+window.addEventListener('resize',()=>{
+  layoutCells();
+  render();
+});
+
+layoutCells();
+grid=emptyGrid();
+addRandom();
+addRandom();
+render();
+showOverlay('2048','Играть');
+})();
+</script>
+</body>
+</html>
