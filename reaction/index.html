@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>⚡ Reaction</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; --red:#ff4466; --green:#00ff88; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:22px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:20px; max-width:420px; width:100%; text-align:center; }
+#stats { display:flex; justify-content:space-around; margin-bottom:16px; }
+.stat { text-align:center; }
+.stat-label { font-size:11px; color:#888; text-transform:uppercase; letter-spacing:1px; }
+.stat-val { font-size:20px; font-weight:bold; color:var(--acc); }
+#zone { width:100%; aspect-ratio:4/3; border-radius:12px; display:flex; align-items:center; justify-content:center; font-size:18px; font-weight:bold; cursor:pointer; user-select:none; -webkit-user-select:none; transition:background 0.15s; border:2px solid var(--border); }
+#zone.wait { background:#1a1a2e; color:#888; }
+#zone.go { background:var(--green); color:#0a0a0f; }
+#zone.early { background:var(--red); color:#fff; }
+#zone.result { background:#1a1a2e; color:var(--acc); }
+#zone:active { transform:scale(0.98); }
+#msg { margin-top:12px; font-size:14px; color:#aaa; min-height:20px; }
+#best { margin-top:8px; font-size:13px; color:#666; }
+</style>
+</head>
+<body>
+<h1>⚡ Reaction</h1>
+<div class="game">
+    <div id="stats">
+        <div class="stat"><div class="stat-label">Последний</div><div class="stat-val" id="last">—</div></div>
+        <div class="stat"><div class="stat-label">Средний</div><div class="stat-val" id="avg">—</div></div>
+        <div class="stat"><div class="stat-label">Раунд</div><div class="stat-val" id="round">1</div></div>
+    </div>
+    <div id="zone" class="wait">Тапни, чтобы начать</div>
+    <div id="msg">Жди зелёный — тапай быстро</div>
+    <div id="best"></div>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const zone = document.getElementById('zone');
+const msg = document.getElementById('msg');
+const lastEl = document.getElementById('last');
+const avgEl = document.getElementById('avg');
+const roundEl = document.getElementById('round');
+const bestEl = document.getElementById('best');
+
+let state = 'idle'; // idle | waiting | go | early | done
+let goTime = 0;
+let results = [];
+let round = 1;
+let timer = null;
+
+const TOTAL = 5;
+
+function loadBest() {
+    try { return JSON.parse(localStorage.getItem('reaction_best')) || []; } catch(e) { return []; }
+}
+function saveBest(r) {
+    let b = loadBest();
+    b.push(r);
+    b.sort((a,c) => a - c);
+    b = b.slice(0, 10);
+    localStorage.setItem('reaction_best', JSON.stringify(b));
+    return b;
+}
+
+function updateStats() {
+    lastEl.textContent = results.length ? results[results.length-1] + 'мс' : '—';
+    if (results.length) {
+        const avg = Math.round(results.reduce((a,b) => a+b, 0) / results.length);
+        avgEl.textContent = avg + 'мс';
+    } else {
+        avgEl.textContent = '—';
+    }
+    roundEl.textContent = Math.min(round, TOTAL);
+    const b = loadBest();
+    if (b.length) bestEl.textContent = '🏆 Лучший: ' + b[0] + 'мс';
+}
+
+function startRound() {
+    state = 'waiting';
+    zone.className = 'wait';
+    zone.textContent = 'Жди...';
+    msg.textContent = 'Тапни когда станет зелёным';
+    updateStats();
+    // Random delay 1-4s
+    const delay = 1000 + Math.random() * 3000;
+    timer = setTimeout(() => {
+        state = 'go';
+        goTime = performance.now();
+        zone.className = 'go';
+        zone.textContent = 'ТАП!';
+    }, delay);
+}
+
+function onTap() {
+    if (state === 'idle') {
+        round = 1;
+        results = [];
+        startRound();
+    } else if (state === 'waiting') {
+        // Too early!
+        clearTimeout(timer);
+        state = 'early';
+        zone.className = 'early';
+        zone.textContent = 'Рано!';
+        msg.textContent = 'Жди зелёный...';
+        setTimeout(() => startRound(), 1200);
+    } else if (state === 'go') {
+        const ms = Math.round(performance.now() - goTime);
+        results.push(ms);
+        round++;
+        state = 'done';
+        zone.className = 'result';
+        zone.textContent = ms + ' мс';
+        if (round > TOTAL) {
+            finishGame();
+        } else {
+            msg.textContent = 'Раунд ' + round + ' из ' + TOTAL;
+            setTimeout(() => startRound(), 1500);
+        }
+    }
+}
+
+function finishGame() {
+    state = 'idle';
+    const avg = Math.round(results.reduce((a,b) => a+b, 0) / results.length);
+    const best = Math.min(...results);
+    saveBest(avg);
+    zone.className = 'result';
+    zone.textContent = 'Финиш!';
+    msg.textContent = 'Средний: ' + avg + 'мс | Лучший: ' + best + 'мс';
+    round = 1;
+    updateStats();
+    // Allow restart
+    setTimeout(() => {
+        zone.textContent = 'Ещё раз? Тапни';
+        zone.className = 'wait';
+        state = 'idle';
+    }, 2000);
+}
+
+zone.addEventListener('click', onTap);
+zone.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    onTap();
+}, { passive: false });
+
+updateStats();
+</script>
+</body>
+</html>
