@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🏗️ Stack Tower</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏗️</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#score { text-align:center; font-size:18px; color:var(--acc); margin-bottom:4px; }
+#best { text-align:center; font-size:12px; color:#888; margin-bottom:8px; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:var(--fg); min-height:18px; }
+.board { position:relative; width:100%; aspect-ratio:3/4; background:linear-gradient(180deg,#0f0f1a 0%,#141428 100%); border-radius:8px; overflow:hidden; touch-action:manipulation; user-select:none; }
+.block { position:absolute; height:18px; border-radius:3px; box-shadow:0 2px 6px rgba(0,0,0,.5); }
+.block.top { box-shadow:0 0 12px rgba(0,255,136,.4); }
+.falling { transition:none; }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>Stack Tower</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best"></div>
+    <div id="status">Тапни, чтобы сдвинуть блок</div>
+    <div class="board" id="board"></div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const board = document.getElementById('board');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+
+const BW = 140; // starting block width (px)
+const BH = 18;  // block height
+let W, H;
+let score = 0, best = 0;
+let running = false;
+let animId = null;
+let current = null; // {el, x, dir, speed, baseX}
+let speed = 2.2;
+
+function measure() {
+  W = board.clientWidth;
+  H = board.clientHeight;
+}
+measure();
+window.addEventListener('resize', () => { if (!running) measure(); });
+
+function shade(hue) {
+  const l = 45 + (score % 6) * 4;
+  return `hsl(${hue}, 70%, ${l}%)`;
+}
+
+function addBlock(x, w, cls) {
+  const el = document.createElement('div');
+  el.className = 'block' + (cls ? ' ' + cls : '');
+  el.style.width = w + 'px';
+  el.style.left = x + 'px';
+  el.style.bottom = '40px';
+  el.style.background = shade(score);
+  board.appendChild(el);
+  return el;
+}
+
+function start() {
+  cancelAnimationFrame(animId);
+  board.querySelectorAll('.block').forEach(b => b.remove());
+  score = 0;
+  speed = 2.2;
+  running = true;
+  startBtn.textContent = 'Ещё раз';
+  statusEl.textContent = 'Тапни, чтобы сдвинуть блок';
+  updateScore();
+  // base
+  addBlock((W - BW) / 2, BW, 'top');
+  spawn();
+}
+
+function spawn() {
+  if (current) current.el.remove();
+  const w = Math.max(30, BW - score * 3);
+  const el = addBlock(0, w, 'top');
+  current = { el, x: 0, dir: 1, speed, w, range: W };
+  loop();
+}
+
+function loop() {
+  if (!running || !current) return;
+  const c = current;
+  c.x += c.dir * c.speed;
+  if (c.x + c.w > c.range) { c.x = c.range - c.w; c.dir = -1; }
+  if (c.x < 0) { c.x = 0; c.dir = 1; }
+  c.el.style.left = c.x + 'px';
+  animId = requestAnimationFrame(loop);
+}
+
+function place() {
+  if (!running || !current) return;
+  const c = current;
+  cancelAnimationFrame(animId);
+  // find block below
+  const below = [...board.querySelectorAll('.block')].filter(b => b !== c.el).pop();
+  const bx = parseFloat(below.style.left);
+  const bw = parseFloat(below.style.width);
+  const overlap = Math.min(c.x + c.w, bx + bw) - Math.max(c.x, bx);
+  if (overlap <= 0) {
+    // missed entirely — fall and game over
+    c.el.style.transition = 'transform 0.5s ease-in, opacity 0.5s';
+    c.el.style.transform = 'translateY(300px) rotate(20deg)';
+    c.el.style.opacity = '0';
+    current = null;
+    gameOver();
+    return;
+  }
+  // trim: shift to aligned edge, shrink
+  const newW = overlap;
+  const newX = Math.max(c.x, bx);
+  c.el.style.left = newX + 'px';
+  c.el.style.width = newW + 'px';
+  c.el.classList.remove('top');
+  below.classList.remove('top');
+  // drop the overhanging part
+  const off = document.createElement('div');
+  off.className = 'block falling';
+  off.style.height = BH + 'px';
+  off.style.background = c.el.style.background;
+  if (c.x < bx) {
+    off.style.left = c.x + 'px';
+    off.style.width = (bx - c.x) + 'px';
+  } else {
+    off.style.left = (bx + bw) + 'px';
+    off.style.width = (c.x + c.w - bx - bw) + 'px';
+  }
+  board.appendChild(off);
+  off.style.transition = 'transform 0.5s ease-in, opacity 0.5s';
+  requestAnimationFrame(() => {
+    off.style.transform = 'translateY(300px) rotate(-15deg)';
+    off.style.opacity = '0';
+  });
+  setTimeout(() => off.remove(), 550);
+  score++;
+  updateScore();
+  speed = Math.min(4.5, 2.2 + score * 0.08);
+  current = null;
+  spawn();
+}
+
+function gameOver() {
+  running = false;
+  if (score > best) { best = score; localStorage.setItem('stack_best', best); }
+  bestEl.textContent = 'Рекорд: ' + best;
+  statusEl.textContent = 'Пал! Счёт: ' + score;
+}
+
+function updateScore() { scoreEl.textContent = score; }
+best = parseInt(localStorage.getItem('stack_best') || '0');
+bestEl.textContent = 'Рекорд: ' + best;
+
+startBtn.addEventListener('click', start);
+board.addEventListener('pointerdown', e => { e.preventDefault(); if (running) place(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (running) place(); else start();
+  }
+});
+</script>
+</body>
+</html>
