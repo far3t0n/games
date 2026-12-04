@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Тихий сигнал — quiet-signal</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; overflow: hidden;
+    background: #04060c; color: #e0e6f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    z-index: 10; font-size: 14px; pointer-events: none;
+  }
+  .hud-item {
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; padding: 5px 10px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  #round { color: #c8b8ff; }
+  #score { color: #8ff0c8; }
+  #lives { color: #ff8f8f; }
+  #time { color: #ffd98a; }
+  #overlay {
+    position: absolute; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(4,6,12,0.88);
+    text-align: center; padding: 24px;
+  }
+  #overlay h1 { font-size: 26px; margin-bottom: 12px; color: #9fd8ff; font-weight: 600; }
+  #overlay p { font-size: 14px; line-height: 1.5; max-width: 340px; color: #aab4cc; margin-bottom: 20px; }
+  #overlay button {
+    background: #1a2a4a; color: #cfe4ff;
+    border: 1px solid #3a5a9a; border-radius: 10px;
+    padding: 12px 28px; font-size: 16px; cursor: pointer;
+  }
+  #overlay button:active { background: #243a66; }
+  #final { font-size: 20px; color: #8ff0c8; margin-bottom: 16px; display: none; }
+  #games-nav { position: absolute; bottom: 10px; right: 12px; z-index: 15; pointer-events: auto; }
+  #games-nav a {
+    color: #5a6a8a; text-decoration: none; font-size: 12px;
+    background: rgba(10,14,26,0.7); border: 1px solid rgba(90,106,138,0.3);
+    border-radius: 6px; padding: 4px 10px;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="hud">
+    <span class="hud-item" id="round">раунд 1</span>
+    <span class="hud-item" id="score">0</span>
+    <span class="hud-item" id="lives">● ● ●</span>
+    <span class="hud-item" id="time">—</span>
+  </div>
+  <div id="overlay">
+    <h1>Тихий сигнал</h1>
+    <p>Все точки дрейфуют вместе с потоком. Одна — движется <b>чуть-чуть иначе</b>. Найди её. Тап по шуму — штраф, 3 штрафа — конец.</p>
+    <div id="final"></div>
+    <button id="start">старт</button>
+  </div>
+  <nav id="games-nav"><a href="../">← все игры</a></nav>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- звук ----------
+let AC = null;
+function audio() {
+  if (!AC) {
+    try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  if (AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function noiseLoop() {
+  // тихий розовый-подобный шум дрейфующего поля
+  const ac = audio(); if (!ac) return;
+  const len = ac.sampleRate * 2;
+  const buf = ac.createBuffer(1, len, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,b7=0;
+  for (let i = 0; i < len; i++) {
+    const w = Math.random() * 2 - 1;
+    b0 = 0.99886*b0 + w*0.0555179; b1 = 0.99332*b1 + w*0.0750759;
+    b2 = 0.96900*b2 + w*0.1538520; b3 = 0.86650*b3 + w*0.3104856;
+    b4 = 0.55000*b4 + w*0.5329522; b5 = -0.7616*b5 - w*0.0168980;
+    b6 = b3 - b7; b7 = b3;
+    d[i] = (b0+b1+b2+b3+b4+b5+b6+b7 + w*0.5362) * 0.08;
+  }
+  const src = ac.createBufferSource();
+  src.buffer = buf; src.loop = true;
+  const filt = ac.createBiquadFilter();
+  filt.type = 'lowpass'; filt.frequency.value = 800;
+  const g = ac.createGain(); g.gain.value = 0.015;
+  src.connect(filt).connect(g).connect(ac.destination);
+  src.start();
+  return { src, g };
+}
+let fieldNoise = null;
+function beepCatch() {
+  const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(900, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(1400, ac.currentTime + 0.12);
+  g.gain.setValueAtTime(0.18, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.25);
+  o.connect(g).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + 0.3);
+}
+function beepMiss() {
+  const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(160, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(70, ac.currentTime + 0.2);
+  g.gain.setValueAtTime(0.12, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.25);
+  o.connect(g).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + 0.3);
+}
+function beepRound() {
+  const ac = audio(); if (!ac) return;
+  [523, 659, 784].forEach((f, i) => {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0.001, ac.currentTime + i*0.09);
+    g.gain.exponentialRampToValueAtTime(0.15, ac.currentTime + i*0.09 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + i*0.09 + 0.2);
+    o.connect(g).connect(ac.destination);
+    o.start(ac.currentTime + i*0.09); o.stop(ac.currentTime + i*0.09 + 0.25);
+  });
+}
+
+// ---------- состояние ----------
+const S = {
+  running: false,
+  round: 1,
+  score: 0,
+  lives: 3,
+  dots: [],
+  signals: [],
+  roundStart: 0,
+  roundTime: 45,
+  flow: null,      // {dx,dy} текущий поток
+  flowTarget: null,
+  flowTimer: 0,
+  effects: []      // вспышки
+};
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+function levelParams(r) {
+  // u1-3: 30 точек, 1 сигнал, 8%, шум 2 | u4-6: 40, 2, 5%, 3 | u7+: 50, 3, 3%, 4, 2 потока
+  if (r <= 3) return { n: 30, signals: 1, dev: 0.08, noise: 2, dual: false, time: 45 };
+  if (r <= 6) return { n: 40, signals: 2, dev: 0.05, noise: 3, dual: false, time: 45 };
+  return { n: 50, signals: 3, dev: 0.03, noise: 4, dual: true, time: 45 };
+}
+
+function startRound(r) {
+  const p = levelParams(r);
+  S.round = r; S.dots = []; S.signals = [];
+  S.roundStart = performance.now();
+  S.roundTime = p.time;
+  const angle = rand(0, Math.PI * 2);
+  const speed = 0.55;
+  S.flow = { dx: Math.cos(angle) * speed, dy: Math.sin(angle) * speed };
+  S.flowTarget = null; S.flowTimer = 0;
+  for (let i = 0; i < p.n; i++) {
+    let phase = 0;
+    if (p.dual && i >= p.n / 2) phase = Math.PI + rand(-0.5, 0.5);
+    S.dots.push({
+      x: rand(12, W - 12), y: rand(12, H - 12),
+      r: rand(3.2, 4.4),
+      ph: phase,                 // фаза потока (0 или ~π)
+      nx: rand(0, Math.PI * 2),  // фаза шума
+      ns: rand(0.8, 1.2),        // скорость шума
+      isSignal: false,
+      dev: 0,                    // отклонение сдвига
+      caught: false,
+      alpha: 0.8
+    });
+  }
+  // выбрать сигналы
+  const idx = [];
+  for (let i = 0; i < p.n; i++) idx.push(i);
+  for (let k = p.signals - 1; k >= 0; k--) {
+    const j = idx.splice(Math.floor(Math.random() * idx.length), 1)[0];
+    S.dots[j].isSignal = true;
+    S.dots[j].dev = p.dev * (Math.random() < 0.5 ? -1 : 1);
+  }
+  S.signals = S.dots.filter(d => d.isSignal);
+  hud();
+}
+
+function hud() {
+  document.getElementById('round').textContent = 'раунд ' + S.round;
+  document.getElementById('score').textContent = S.score;
+  document.getElementById('lives').textContent = '● '.repeat(S.lives) + '○ '.repeat(3 - S.lives);
+}
+
+function effectsFlash(x, y, good) {
+  S.effects.push({ x, y, t: 0, good });
+}
+
+function tap(x, y) {
+  if (!S.running) return;
+  // ближайшая точка в радиусе 22px
+  let best = null, bd = 22;
+  for (const d of S.dots) {
+    if (d.caught) continue;
+    const dx = d.x - x, dy = d.y - y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < bd) { bd = dist; best = d; }
+  }
+  if (!best) return;
+  if (best.isSignal) {
+    best.caught = true;
+    const elapsed = (performance.now() - S.roundStart) / 1000;
+    const speedBonus = Math.max(0.5, 1 + (S.roundTime - elapsed) / S.roundTime);
+    S.score += Math.round(50 * speedBonus);
+    effectsFlash(best.x, best.y, true);
+    beepCatch();
+    if (S.signals.every(s => s.caught)) {
+      // раунд пройден
+      S.score += Math.round(100 + S.lives * 20);
+      if (S.lives === 3) S.score += 100; // бонус 0 штрафов
+      beepRound();
+      if (S.round >= 8) { endGame(); return; }
+      startRound(S.round + 1);
+    }
+  } else {
+    best.alpha = 0.3;
+    S.lives--;
+    S.score = Math.max(0, S.score - 5);
+    effectsFlash(best.x, best.y, false);
+    beepMiss();
+    if (S.lives <= 0) endGame();
+  }
+  hud();
+}
+
+function endGame() {
+  S.running = false;
+  const ov = document.getElementById('overlay');
+  const fin = document.getElementById('final');
+  fin.style.display = 'block';
+  fin.textContent = 'итог: ' + S.score + ' очков, раунд ' + S.round;
+  document.getElementById('start').textContent = 'ещё раз';
+  ov.style.display = 'flex';
+  if (fieldNoise) { try { fieldNoise.src.stop(); } catch(e){} fieldNoise = null; }
+}
+
+document.getElementById('start').addEventListener('click', () => {
+  audio();
+  document.getElementById('overlay').style.display = 'none';
+  S.score = 0; S.lives = 3; S.running = true;
+  startRound(1);
+  if (!fieldNoise) fieldNoise = noiseLoop();
+});
+
+window.__QS = S;  // debug hook
+cv.addEventListener('pointerdown', e => {
+  const rect = cv.getBoundingClientRect();
+  tap(e.clientX - rect.left, e.clientY - rect.top);
+});
+
+// ---------- цикл ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!S.running) { draw(); return; }
+
+  const p = levelParams(S.round);
+  // смена направления потока
+  S.flowTimer -= dt;
+  if (S.flowTimer <= 0) {
+    const a = rand(0, Math.PI * 2);
+    S.flowTarget = { dx: Math.cos(a) * 0.55, dy: Math.sin(a) * 0.55 };
+    S.flowTimer = 10;
+  }
+  if (S.flowTarget) {
+    S.flow.dx += (S.flowTarget.dx - S.flow.dx) * dt * 0.8;
+    S.flow.dy += (S.flowTarget.dy - S.flow.dy) * dt * 0.8;
+  }
+
+  for (const d of S.dots) {
+    if (d.caught) continue;
+    const f = (d.ph === 0 ? 1 : -1);
+    let dx = S.flow.dx * f, dy = S.flow.dy * f;
+    // сигнал: сдвиг отличается от среднего поля на dev
+    if (d.isSignal) { dx *= (1 + d.dev); dy *= (1 + d.dev); }
+    // индивидуальный шум
+    d.nx += dt * d.ns * 2;
+    dx += Math.cos(d.nx) * p.noise * dt * 60 * 0.016;
+    dy += Math.sin(d.nx * 1.3) * p.noise * dt * 60 * 0.016;
+    d.x += dx * 60 * dt;
+    d.y += dy * 60 * dt;
+    // обёртка
+    const m = 14;
+    if (d.x < -m) d.x = W + m; if (d.x > W + m) d.x = -m;
+    if (d.y < -m) d.y = H + m; if (d.y > H + m) d.y = -m;
+    if (!d.isSignal) d.alpha += (0.8 - d.alpha) * dt * 2;
+  }
+  // таймер
+  const elapsed = (now - S.roundStart) / 1000;
+  const left = Math.max(0, S.roundTime - elapsed);
+  document.getElementById('time').textContent = Math.ceil(left) + 'с';
+  if (left <= 0) {
+    // пропуск раунда: штраф, дальше
+    S.lives--;
+    hud();
+    if (S.lives <= 0) { endGame(); return; }
+    if (S.round >= 8) { S.round = 8; }
+    startRound(S.round + 1);
+  }
+  // эффекты
+  for (let i = S.effects.length - 1; i >= 0; i--) {
+    S.effects[i].t += dt;
+    if (S.effects[i].t > 0.5) S.effects.splice(i, 1);
+  }
+  draw();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  // лёгкая сетка потока
+  ctx.strokeStyle = 'rgba(60,80,120,0.06)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < W; x += 44) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y < H; y += 44) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  for (const d of S.dots) {
+    if (d.caught) continue;
+    ctx.globalAlpha = d.alpha;
+    ctx.fillStyle = d.isSignal ? '#8fb8e8' : '#7d92b8';
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  // вспышки
+  for (const e of S.effects) {
+    const k = e.t / 0.5;
+    ctx.globalAlpha = 1 - k;
+    ctx.strokeStyle = e.good ? '#8ff0c8' : '#ff8f8f';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 6 + k * 22, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
