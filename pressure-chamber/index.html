@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Давление — pressure-chamber</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  width: 100%; height: 100%;
+  background: #0a0c10;
+  color: #c8d0dc;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+#wrap {
+  position: relative;
+  width: 100vw; height: 100vh;
+  display: flex; flex-direction: column;
+  align-items: center;
+}
+#hud {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  max-width: 520px;
+  padding: 10px 14px 4px;
+  font-size: 14px;
+  z-index: 10;
+}
+#hud .item { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+#hud .label { font-size: 10px; color: #5a6470; text-transform: uppercase; letter-spacing: 1px; }
+#hud .val { font-size: 18px; font-weight: 700; color: #e8eef4; }
+#hud .val.gold { color: #f0c040; }
+#hud .val.red { color: #e05050; }
+#hud .val.green { color: #50d080; }
+#hud .val.cyan { color: #40c8e0; }
+#canvas-wrap {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+canvas { display: block; touch-action: none; }
+#msg {
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 22px; font-weight: 800;
+  color: #f0c040;
+  text-align: center;
+  z-index: 20;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s;
+  width: 90%;
+}
+#msg.show { opacity: 1; }
+#msg .sub { font-size: 13px; color: #8a94a0; font-weight: 400; margin-top: 6px; }
+#hint {
+  position: absolute;
+  bottom: 12px; left: 50%;
+  transform: translateX(-50%);
+  font-size: 12px; color: #5a6470;
+  z-index: 10;
+  text-align: center;
+  width: 90%;
+}
+#meter-wrap {
+  width: 100%; max-width: 520px;
+  padding: 4px 14px 10px;
+  z-index: 10;
+}
+#meter {
+  position: relative;
+  width: 100%; height: 16px;
+  background: #141820;
+  border-radius: 8px;
+  overflow: hidden;
+}
+#meter .zone {
+  position: absolute; top: 0; bottom: 0;
+  background: rgba(80, 208, 128, 0.25);
+  border-left: 1px solid rgba(80, 208, 128, 0.6);
+  border-right: 1px solid rgba(80, 208, 128, 0.6);
+}
+#meter .needle {
+  position: absolute; top: 0; bottom: 0;
+  width: 3px; background: #e8eef4;
+  border-radius: 2px;
+}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="item"><span class="label">Уровень</span><span class="val" id="lvl">1</span></div>
+    <div class="item"><span class="label">Давление</span><span class="val" id="press">0.00</span></div>
+    <div class="item"><span class="label">Время</span><span class="val gold" id="time">0.0</span></div>
+    <div class="item"><span class="label">Счёт</span><span class="val cyan" id="score">0</span></div>
+  </div>
+  <div id="meter-wrap">
+    <div id="meter">
+      <div class="zone" id="zone"></div>
+      <div class="needle" id="needle"></div>
+    </div>
+  </div>
+  <div id="canvas-wrap">
+    <canvas id="cv"></canvas>
+    <div id="msg"></div>
+  </div>
+  <div id="hint">тап по краю — сдвинуть стену внутрь · удерживай — наружу</div>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+let W = 0, H = 0;
+
+function resize() {
+  const wrap = document.getElementById('canvas-wrap');
+  W = Math.min(wrap.clientWidth, 520);
+  H = wrap.clientHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+// ---------- audio ----------
+let AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); return AC; }
+function blip(freq, dur, gain, type) {
+  type = type || 'sine';
+  const ac = audio(); const o = ac.createOscillator(); const g = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(gain, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+function noiseBurst(dur, freq, gain) {
+  const ac = audio();
+  const buf = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const src = ac.createBufferSource(); src.buffer = buf;
+  const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(gain, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  src.connect(f); f.connect(g); g.connect(ac.destination);
+  src.start();
+}
+let humOsc = null, humGain = null;
+function startHum() {
+  const ac = audio();
+  humOsc = ac.createOscillator(); humGain = ac.createGain();
+  humOsc.type = 'sine'; humGain.gain.value = 0;
+  humOsc.connect(humGain); humGain.connect(ac.destination);
+  humOsc.start();
+}
+function setHum(p) {
+  if (!humOsc) return;
+  humOsc.frequency.value = 80 + p * 220;
+  humGain.gain.value = Math.min(0.08, p * 0.1);
+}
+
+// ---------- game state ----------
+const P = {
+  box: { x: 0, y: 0, w: 0, h: 0 },
+  base: { w: 0, h: 0 },
+  particles: [],
+  pressure: 0,
+  time: 0,
+  score: 0,
+  level: 1,
+  alive: false,
+  over: false,
+  inZoneTime: 0,
+  deviation: 0,
+  scriptT: 0,
+  wallFlash: { left: 0, right: 0, top: 0, bottom: 0 }
+};
+let longPress = null;
+const EDGE = 26;
+
+function levelCfg(l) {
+  if (l <= 3) return { n: 24, zone: [0.35, 0.75], volSpeed: 0.05, heat: false, irregular: false, timer: 20 };
+  if (l <= 6) return { n: 32, zone: [0.40, 0.70], volSpeed: 0.09, heat: true, irregular: false, timer: 25 };
+  return { n: 40, zone: [0.45, 0.65], volSpeed: 0.13, heat: true, irregular: true, timer: 30 };
+}
+
+function initLevel(l) {
+  P.level = l;
+  const cfg = levelCfg(l);
+  P.base.w = W * 0.8; P.base.h = H * 0.8;
+  P.box = { x: (W - P.base.w) / 2, y: (H - P.base.h) / 2, w: P.base.w, h: P.base.h };
+  P.particles = [];
+  const speedBase = 0.8;
+  for (let i = 0; i < cfg.n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = speedBase * (0.6 + Math.random() * 0.8);
+    P.particles.push({
+      x: P.box.x + 20 + Math.random() * (P.box.w - 40),
+      y: P.box.y + 20 + Math.random() * (P.box.h - 40),
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s
+    });
+  }
+  P.pressure = 0;
+  P.time = 0; P.inZoneTime = 0; P.deviation = 0;
+  P.scriptT = 0;
+  P.alive = true; P.over = false;
+  pressAccumHits = 0; pressAccumImp = 0; pressWindowT = 0;
+  updateHUD();
+  updateZoneEl(cfg);
+}
+
+function updateZoneEl(cfg) {
+  const z = document.getElementById('zone');
+  z.style.left = (cfg.zone[0] * 100) + '%';
+  z.style.width = ((cfg.zone[1] - cfg.zone[0]) * 100) + '%';
+}
+
+// ---------- physics ----------
+let pressAccumHits = 0, pressAccumImp = 0, pressWindowT = 0;
+
+function stepPhysics(dt, cfg) {
+  P.scriptT += dt * cfg.volSpeed;
+  if (cfg.irregular) {
+    const sw = 1 + 0.18 * Math.sin(P.scriptT);
+    const sh = 1 + 0.18 * Math.sin(P.scriptT * 1.3 + 1.7);
+    P.box.w = P.base.w * sw; P.box.h = P.base.h * sh;
+  } else {
+    const target = 1 + 0.18 * Math.sin(P.scriptT);
+    P.box.w = P.base.w * target; P.box.h = P.base.h * target;
+  }
+  P.box.w = Math.min(P.box.w, P.base.w);
+  P.box.h = Math.min(P.box.h, P.base.h);
+  P.box.x = (W - P.box.w) / 2;
+  P.box.y = (H - P.box.h) / 2;
+
+  const b = P.box;
+  for (const p of P.particles) {
+    p.x += p.vx * dt * 60;
+    p.y += p.vy * dt * 60;
+    if (p.x < b.x + 4) { p.x = b.x + 4; const imp = Math.abs(p.vx); p.vx = -p.vx; registerHit(imp); }
+    if (p.x > b.x + b.w - 4) { p.x = b.x + b.w - 4; const imp = Math.abs(p.vx); p.vx = -p.vx; registerHit(imp); }
+    if (p.y < b.y + 4) { p.y = b.y + 4; const imp = Math.abs(p.vy); p.vy = -p.vy; registerHit(imp); }
+    if (p.y > b.y + b.h - 4) { p.y = b.y + b.h - 4; const imp = Math.abs(p.vy); p.vy = -p.vy; registerHit(imp); }
+  }
+  if (cfg.heat && Math.random() < dt * 0.5) {
+    const p = P.particles[(Math.random() * P.particles.length) | 0];
+    const a = Math.random() * Math.PI * 2;
+    p.vx += Math.cos(a) * 0.8; p.vy += Math.sin(a) * 0.8;
+  }
+  for (const p of P.particles) {
+    const s = Math.hypot(p.vx, p.vy);
+    const max = 3.2;
+    if (s > max) { p.vx *= max / s; p.vy *= max / s; }
+  }
+
+  pressWindowT += dt;
+  if (pressWindowT >= 0.25) {
+    const avgImp = pressAccumImp / Math.max(1, pressAccumHits);
+    const rate = pressAccumHits / pressWindowT * avgImp;
+    const target = clamp(rate * 0.10, 0, 1);
+    // exponential smoothing for a stable gauge
+    P.pressure += (target - P.pressure) * Math.min(1, dt * 4);
+    pressAccumHits = 0; pressAccumImp = 0; pressWindowT = 0;
+  }
+}
+
+function registerHit(imp) {
+  pressAccumHits++; pressAccumImp += imp;
+  if (Math.random() < 0.1) blip(400, 0.02, Math.min(0.04, imp * 0.015), 'triangle');
+}
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+// ---------- scoring ----------
+function stepScore(dt, cfg) {
+  if (P.pressure >= cfg.zone[0] && P.pressure <= cfg.zone[1]) {
+    P.inZoneTime += dt;
+    P.time += dt;
+  } else {
+    const d = P.pressure < cfg.zone[0] ? cfg.zone[0] - P.pressure : P.pressure - cfg.zone[1];
+    P.deviation += d;
+    if (P.inZoneTime >= 5) {
+      P.score += Math.round(P.inZoneTime * 10 * Math.max(0.4, 1 - P.deviation * 0.05));
+      blip(800, 0.1, 0.1); blip(1000, 0.12, 0.08);
+      P.inZoneTime = 0; P.deviation = 0;
+    }
+  }
+  if (P.pressure > 0.9) endRound('ВЗРЫВ', false);
+  else if (P.pressure < 0.2 && P.time > 8) endRound('УДУШЬЕ', false);
+}
+
+function endRound(text, win) {
+  P.over = true; P.alive = false;
+  P.time = 0;
+  if (win) {
+    P.score += 500;
+    showMsg(text, 'уровень пройден! +500');
+    noiseBurst(0.4, 800, 0.1);
+    blip(500, 0.15, 0.12); setTimeout(() => blip(700, 0.15, 0.12), 120); setTimeout(() => blip(1000, 0.2, 0.12), 240);
+    setTimeout(() => initLevel(P.level + 1), 1600);
+  } else {
+    if (text === 'ВЗРЫВ') { noiseBurst(0.5, 400, 0.15); blip(80, 0.4, 0.15); }
+    else { blip(400, 0.4, 0.1); }
+    showMsg(text, 'счёт: ' + P.score + ' — тап для рестарта');
+  }
+  updateHUD();
+}
+
+// ---------- wall tap ----------
+function moveWall(side) {
+  const b = P.box;
+  const d = 22;
+  if (side === 'left') { b.x += d; b.w -= d; }
+  if (side === 'right') b.w -= d;
+  if (side === 'top') { b.y += d; b.h -= d; }
+  if (side === 'bottom') b.h -= d;
+  for (const p of P.particles) {
+    if (p.x < b.x + 4) p.x = b.x + 4;
+    if (p.x > b.x + b.w - 4) p.x = b.x + b.w - 4;
+    if (p.y < b.y + 4) p.y = b.y + 4;
+    if (p.y > b.y + b.h - 4) p.y = b.y + b.h - 4;
+  }
+  P.wallFlash[side] = 1;
+  blip(60, 0.15, 0.12, 'sine');
+}
+function expandWall(side) {
+  const b = P.box;
+  const d = 14;
+  if (side === 'left') { b.x -= d; b.w += d; }
+  if (side === 'right') b.w += d;
+  if (side === 'top') { b.y -= d; b.h += d; }
+  if (side === 'bottom') b.h += d;
+  for (const p of P.particles) {
+    if (p.x < b.x + 4) p.x = b.x + 4;
+    if (p.x > b.x + b.w - 4) p.x = b.x + b.w - 4;
+    if (p.y < b.y + 4) p.y = b.y + 4;
+    if (p.y > b.y + b.h - 4) p.y = b.y + b.h - 4;
+  }
+  P.wallFlash[side] = 1;
+  blip(80, 0.1, 0.08, 'sine');
+}
+
+function edgeAt(x, y) {
+  const b = P.box;
+  const m = EDGE;
+  if (x < b.x + m && x > b.x - 10 && y > b.y && y < b.y + b.h) return 'left';
+  if (x > b.x + b.w - m && x < b.x + b.w + 10 && y > b.y && y < b.y + b.h) return 'right';
+  if (y < b.y + m && y > b.y - 10 && x > b.x && x < b.x + b.w) return 'top';
+  if (y > b.y + b.h - m && y < b.y + b.h + 10 && x > b.x && x < b.x + b.w) return 'bottom';
+  return null;
+}
+
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  const t = e.touches ? (e.touches[0] || e.changedTouches[0]) : e;
+  return { x: t.clientX - r.left, y: t.clientY - r.top };
+}
+
+cv.addEventListener('pointerdown', (e) => {
+  if (!P.alive) {
+    if (P.over) { P.score = 0; initLevel(1); }
+    return;
+  }
+  audio();
+  const p2 = pos(e);
+  const side = edgeAt(p2.x, p2.y);
+  if (side) {
+    moveWall(side);
+    longPress = { side: side, timer: setInterval(() => expandWall(side), 160) };
+  }
+  e.preventDefault();
+});
+window.addEventListener('pointerup', () => {
+  if (longPress) { clearInterval(longPress.timer); longPress = null; }
+});
+
+// ---------- render ----------
+function render() {
+  ctx.fillStyle = '#0a0c10';
+  ctx.fillRect(0, 0, W, H);
+  const b = P.box;
+  const cfg = levelCfg(P.level);
+  ctx.strokeStyle = '#3a4450';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = 'rgba(255,255,255,0.04)';
+  ctx.fillRect(b.x, b.y, EDGE, b.h);
+  ctx.fillRect(b.x + b.w - EDGE, b.y, EDGE, b.h);
+  ctx.fillRect(b.x, b.y, b.w, EDGE);
+  ctx.fillRect(b.x, b.y + b.h - EDGE, b.w, EDGE);
+  for (const s of ['left', 'right', 'top', 'bottom']) {
+    if (P.wallFlash[s] > 0) {
+      ctx.fillStyle = 'rgba(240,192,64,' + (P.wallFlash[s] * 0.35) + ')';
+      if (s === 'left') ctx.fillRect(b.x, b.y, 6, b.h);
+      if (s === 'right') ctx.fillRect(b.x + b.w - 6, b.y, 6, b.h);
+      if (s === 'top') ctx.fillRect(b.x, b.y, b.w, 6);
+      if (s === 'bottom') ctx.fillRect(b.x, b.y + b.h - 6, b.w, 6);
+      P.wallFlash[s] -= 0.06;
+    }
+  }
+  const inZone = P.pressure >= cfg.zone[0] && P.pressure <= cfg.zone[1];
+  const col = inZone ? '#50d080' : (P.pressure > 0.8 ? '#e05050' : (P.pressure < 0.3 ? '#8090c0' : '#40c8e0'));
+  ctx.fillStyle = col;
+  for (const p of P.particles) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const n = document.getElementById('needle');
+  n.style.left = (P.pressure * 100) + '%';
+  n.style.background = col;
+  const pv = document.getElementById('press');
+  pv.textContent = P.pressure.toFixed(2);
+  pv.className = 'val ' + (inZone ? 'green' : (P.pressure > 0.8 ? 'red' : ''));
+  setHum(P.pressure);
+}
+
+function showMsg(main, sub) {
+  const m = document.getElementById('msg');
+  m.innerHTML = main + (sub ? '<div class="sub">' + sub + '</div>' : '');
+  m.classList.add('show');
+  setTimeout(() => m.classList.remove('show'), 1400);
+}
+function updateHUD() {
+  document.getElementById('lvl').textContent = P.level;
+  document.getElementById('score').textContent = P.score;
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (P.alive) {
+    const cfg = levelCfg(P.level);
+    stepPhysics(dt, cfg);
+    stepScore(dt, cfg);
+    document.getElementById('time').textContent = P.time.toFixed(1);
+    updateHUD();
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+setInterval(() => {
+  if (!P.alive) return;
+  const cfg = levelCfg(P.level);
+  if (P.time >= cfg.timer && P.score > 0) endRound('ГОТОВО', true);
+}, 500);
+
+resize();
+startHum();
+initLevel(1);
+requestAnimationFrame(loop);
+</script>
+<script src="../games-nav.js"></script>
+</body>
+</html>
