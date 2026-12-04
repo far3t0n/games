@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🎯 Catch</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎯</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ccff; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:12px; max-width:400px; width:100%; }
+#hud { display:flex; justify-content:space-between; margin-bottom:8px; font-size:16px; }
+#score { color:var(--acc); font-weight:bold; }
+#lives { color:#ff4444; }
+canvas { width:100%; border-radius:8px; background:#0f0f1a; display:block; touch-action:none; }
+#status { text-align:center; margin-top:8px; font-size:14px; color:#888; min-height:20px; }
+.btn { display:block; width:100%; padding:12px; margin-top:8px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+</style>
+</head>
+<body>
+<h1>🎯 Catch</h1>
+<div class="game">
+    <div id="hud">
+        <span>Счёт: <span id="score">0</span></span>
+        <span>❤️ <span id="lives">3</span></span>
+    </div>
+    <canvas id="canvas" width="376" height="400"></canvas>
+    <div id="status">Тапни по падающим объектам!</div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const livesEl = document.getElementById('lives');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+
+let score = 0, lives = 3, running = false;
+let objects = [], lastSpawn = 0, spawnInterval = 1000;
+let animId = null;
+
+const EMOJIS = ['🍎','🍌','🍇','⚽','🎈','⭐'];
+const W = canvas.width, H = canvas.height;
+
+function spawnObject() {
+  const emoji = EMOJIS[Math.floor(Math.random() * EMOJIS.length)];
+  const x = 30 + Math.random() * (W - 60);
+  objects.push({
+    x: x,
+    y: -20,
+    emoji: emoji,
+    speed: 1.5 + Math.random() * 2,
+    size: 30,
+    caught: false
+  });
+}
+
+function draw() {
+  if (!running) return;
+  
+  ctx.clearRect(0, 0, W, H);
+  
+  // Draw objects
+  for (let i = objects.length - 1; i >= 0; i--) {
+    const obj = objects[i];
+    obj.y += obj.speed;
+    
+    // Check if caught (tapped)
+    if (obj.caught) {
+      objects.splice(i, 1);
+      continue;
+    }
+    
+    // Check if missed (fell off screen)
+    if (obj.y > H + 20) {
+      objects.splice(i, 1);
+      lives--;
+      livesEl.textContent = lives;
+      if (lives <= 0) {
+        stop();
+        return;
+      }
+      continue;
+    }
+    
+    // Draw emoji
+    ctx.font = obj.size + 'px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(obj.emoji, obj.x, obj.y);
+  }
+  
+  // Spawn new objects
+  const now = Date.now();
+  if (now - lastSpawn > spawnInterval) {
+    spawnObject();
+    lastSpawn = now;
+    // Speed up over time
+    if (spawnInterval > 400) spawnInterval -= 10;
+  }
+  
+  animId = requestAnimationFrame(draw);
+}
+
+function onTap(e) {
+  if (!running) return;
+  
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  
+  let clientX, clientY;
+  if (e.touches) {
+    clientX = e.touches[0].clientX;
+    clientY = e.touches[0].clientY;
+  } else {
+    clientX = e.clientX;
+    clientY = e.clientY;
+  }
+  
+  const x = (clientX - rect.left) * scaleX;
+  const y = (clientY - rect.top) * scaleY;
+  
+  // Check if tapped an object
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    const dx = x - obj.x;
+    const dy = y - obj.y;
+    if (Math.sqrt(dx*dx + dy*dy) < obj.size) {
+      obj.caught = true;
+      score++;
+      scoreEl.textContent = score;
+      break;
+    }
+  }
+}
+
+function start() {
+  score = 0; lives = 3; running = true;
+  objects = [];
+  lastSpawn = Date.now();
+  spawnInterval = 1000;
+  scoreEl.textContent = '0';
+  livesEl.textContent = '3';
+  statusEl.textContent = 'Лови!';
+  startBtn.textContent = 'Ещё раз';
+  draw();
+}
+
+function stop() {
+  running = false;
+  cancelAnimationFrame(animId);
+  ctx.clearRect(0, 0, W, H);
+  statusEl.textContent = 'Конец! Счёт: ' + score;
+}
+
+startBtn.addEventListener('click', start);
+canvas.addEventListener('click', onTap);
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  onTap(e);
+}, { passive: false });
+</script>
+</body>
+</html>
