@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>🫧 Bubble Tap</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🫧</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; }
+* { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; user-select:none; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:420px; width:100%; }
+#hud { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:10px; }
+#score { font-size:22px; color:var(--acc); font-weight:bold; }
+#combo { font-size:14px; color:#ffd166; min-width:60px; text-align:right; }
+#status { text-align:center; margin-bottom:10px; font-size:14px; }
+.board { position:relative; width:100%; aspect-ratio:1; background:radial-gradient(circle at 50% 40%, #12203a 0%, #0c1220 100%); border-radius:8px; overflow:hidden; touch-action:manipulation; }
+.bubble { position:absolute; border-radius:50%; cursor:pointer; display:flex; align-items:center; justify-content:center; font-weight:bold; color:rgba(255,255,255,.85); text-shadow:0 1px 2px rgba(0,0,0,.4); transform:translate(-50%,-50%); animation:pop .18s ease-out forwards; }
+@keyframes pop {
+  0%   { transform:translate(-50%,-50%) scale(1); opacity:1; }
+  60%  { transform:translate(-50%,-50%) scale(1.35); opacity:.9; }
+  100% { transform:translate(-50%,-50%) scale(0); opacity:0; }
+}
+.bubble.spawn { animation:none; }
+#best { text-align:center; font-size:13px; color:#7a7a9a; margin-top:10px; }
+.btn { display:block; width:100%; padding:12px; margin-top:12px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:active { transform:scale(.98); }
+</style>
+</head>
+<body>
+<h1>🫧 Bubble Tap</h1>
+<div class="game">
+  <div id="hud"><div id="score">0</div><div id="combo"></div></div>
+  <div id="status">Тапай пузыри! 30 сек.</div>
+  <div class="board" id="board"></div>
+  <div id="best"></div>
+  <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const board = document.getElementById('board');
+const scoreEl = document.getElementById('score');
+const comboEl = document.getElementById('combo');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const bestEl = document.getElementById('best');
+
+const COLORS = [
+  ['rgba(0,255,136,.25)','#00ff88'],
+  ['rgba(120,180,255,.25)','#78b4ff'],
+  ['rgba(255,209,102,.25)','#ffd166'],
+  ['rgba(255,107,129,.25)','#ff6b81'],
+  ['rgba(196,120,255,.25)','#c478ff'],
+];
+const GAME_MS = 30000;
+let score = 0, combo = 0, comboTimer = null, running = false, endAt = 0, best = +(localStorage.getItem('bubble-tap-best')||0);
+bestEl.textContent = 'Рекорд: ' + best;
+
+function rnd(a,b){ return a + Math.random()*(b-a); }
+
+function spawnBubble(){
+  if(!running) return;
+  const b = document.createElement('div');
+  b.className = 'bubble';
+  const size = rnd(48, 84);
+  b.style.width = b.style.height = size + 'px';
+  b.style.left = rnd(12, 88) + '%';
+  b.style.top = rnd(12, 88) + '%';
+  const c = COLORS[Math.floor(Math.random()*COLORS.length)];
+  b.style.background = 'radial-gradient(circle at 32% 30%, rgba(255,255,255,.55), ' + c[0] + ' 60%)';
+  b.style.boxShadow = 'inset 0 0 12px rgba(255,255,255,.15), 0 0 ' + (size/4) + 'px ' + c[1] + '44';
+  b.dataset.life = String(Math.max(1200, 2600 - (score/15)*40));
+  b.addEventListener('pointerdown', e => { e.preventDefault(); pop(b); }, {passive:false});
+  b._born = performance.now();
+  board.appendChild(b);
+  setTimeout(() => { if(b.parentNode){ b.remove(); combo = 0; comboEl.textContent=''; } }, +b.dataset.life);
+}
+
+function pop(b){
+  if(!running || !b.parentNode) return;
+  b.classList.remove('spawn');
+  b.remove();
+  combo++;
+  const pts = 1 + Math.floor(combo/3);
+  score += pts;
+  scoreEl.textContent = score;
+  comboEl.textContent = combo >= 3 ? '🔥 x' + combo : '';
+  clearTimeout(comboTimer);
+  comboTimer = setTimeout(() => { combo = 0; comboEl.textContent=''; }, 1500);
+}
+
+function start(){
+  score = 0; combo = 0; running = true;
+  scoreEl.textContent = '0'; comboEl.textContent = '';
+  statusEl.textContent = 'Тапай пузыри!';
+  startBtn.textContent = 'Ещё раз';
+  board.innerHTML = '';
+  for(let i=0;i<6;i++) spawnBubble();
+  endAt = performance.now() + GAME_MS;
+  requestAnimationFrame(tick);
+}
+
+function tick(){
+  if(!running) return;
+  const left = endAt - performance.now();
+  if(left <= 0){ return endGame(); }
+  // spawn cadence ramps up with score
+  const interval = Math.max(380, 750 - score*2);
+  if(Math.random() < 0.045) spawnBubble();
+  if(performance.now() % interval < 16.7 && board.children.length < 12) spawnBubble();
+  statusEl.textContent = 'Осталось: ' + Math.ceil(left/1000) + ' c';
+  requestAnimationFrame(tick);
+}
+
+function endGame(){
+  running = false;
+  board.innerHTML = '';
+  statusEl.textContent = 'Итог: ' + score;
+  if(score > best){ best = score; localStorage.setItem('bubble-tap-best', best); bestEl.textContent = '🏆 Новый рекорд: ' + best; }
+  else bestEl.textContent = 'Рекорд: ' + best;
+  startBtn.textContent = 'Ещё раз';
+}
+
+startBtn.addEventListener('click', start);
+</script>
+</body>
+</html>
