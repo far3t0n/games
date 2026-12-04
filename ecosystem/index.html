@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Экосистема</title>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --dim:#7d8590; --acc:#58a6ff; --good:#3fb950; --bad:#f85149; --warn:#d29922;
+          --plant:#3fb950; --prey:#d29922; --pred:#f85149; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); overflow:hidden; touch-action:manipulation; }
+  body { font-family:system-ui,-apple-system,sans-serif; display:flex; flex-direction:column; align-items:center; }
+  #hud { width:100%; max-width:640px; display:flex; justify-content:space-between; padding:8px 14px 2px; font-size:13px; color:var(--dim); }
+  #hud b { color:var(--fg); font-size:16px; }
+  #pop { display:flex; gap:14px; width:100%; max-width:640px; padding:2px 14px 4px; font-size:12px; }
+  #pop span { display:flex; align-items:center; gap:5px; }
+  #pop i { width:10px; height:10px; border-radius:50%; display:inline-block; }
+  #pop .danger { color:var(--bad); animation:blink .6s infinite alternate; }
+  @keyframes blink { from {opacity:.4} to {opacity:1} }
+  #wrap { position:relative; width:100%; max-width:640px; flex:1; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; touch-action:none; }
+  #actions { display:flex; gap:8px; width:100%; max-width:640px; padding:8px 14px 12px; }
+  #actions button { flex:1; border:0; border-radius:10px; padding:12px 4px; font-size:14px; font-weight:700; cursor:pointer; color:#0d1117; }
+  #actions button:active { transform:scale(.96); }
+  #bPlant { background:var(--plant); }
+  #bPrey { background:var(--prey); }
+  #bPred { background:var(--pred); }
+  #hint { padding:0 0 6px; font-size:12px; color:var(--dim); }
+  #overlay { position:fixed; inset:0; background:rgba(13,17,23,.9); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; z-index:10; padding:20px; }
+  #overlay h1 { font-size:26px; font-weight:700; }
+  #overlay p { color:var(--dim); font-size:14px; text-align:center; max-width:360px; line-height:1.55; }
+  #overlay .big { font-size:38px; color:var(--acc); font-weight:800; }
+  #overlay button { margin-top:8px; background:var(--acc); color:#0d1117; border:0; border-radius:10px; padding:12px 34px; font-size:17px; font-weight:700; cursor:pointer; }
+  #overlay button:active { transform:scale(.97); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>⏱ <b id="time">60</b></div>
+  <div>Score <b id="score">0</b></div>
+  <div>Best <b id="best">0</b></div>
+</div>
+<div id="pop">
+  <span><i style="background:var(--plant)"></i>Растения <b id="nPlant">0</b></span>
+  <span><i style="background:var(--prey)"></i>Жертвы <b id="nPrey">0</b></span>
+  <span><i style="background:var(--pred)"></i>Хищники <b id="nPred">0</b></span>
+</div>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="actions">
+  <button id="bPlant">🌿 Еда</button>
+  <button id="bPrey">🐇 Жертва</button>
+  <button id="bPred">🦊 Хищник</button>
+</div>
+<div id="hint">Биом живёт 60 сек. Не дай вымереть ни одному виду!</div>
+<div id="overlay">
+  <h1>🌍 Экосистема</h1>
+  <p>Три вида: растения растут, жертвы их едят, хищники едят жертв.<br>
+  Популяции пульсируют — удерживай все три кривые от нуля.<br>
+  <b>🌿 Еда</b> / <b>🐇 Жертва</b> / <b>🦊 Хищник</b> — добавляй в биом.<br>
+  Если какой-то вид вымер — каскадное вымирание. Держи баланс!</p>
+  <div class="big" id="finalScore"></div>
+  <button id="startBtn">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function(){
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const timeEl=document.getElementById('time'),scoreEl=document.getElementById('score'),
+      bestEl=document.getElementById('best'),
+      nPlantEl=document.getElementById('nPlant'),nPreyEl=document.getElementById('nPrey'),nPredEl=document.getElementById('nPred'),
+      overlay=document.getElementById('overlay'),finalEl=document.getElementById('finalScore'),
+      startBtn=document.getElementById('startBtn');
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  const r=document.getElementById('wrap').getBoundingClientRect();
+  W=Math.min(640,r.width); H=r.height;
+  cv.width=W*DPR; cv.height=H*DPR; cv.style.width=W+'px'; cv.style.height=H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize',resize);
+
+// ---------- ЗВУК (Web Audio API) ----------
+let AC=null;
+function audio(){ if(!AC){ try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){} } if(AC&&AC.state==='suspended')AC.resume(); return AC; }
+function tone(f0,f1,dur,vol,type){
+  const ac=audio(); if(!ac)return;
+  const o=ac.createOscillator(),g=ac.createGain();
+  o.type=type||'sine';
+  o.frequency.setValueAtTime(f0,ac.currentTime);
+  if(f1&&f1!==f0)o.frequency.exponentialRampToValueAtTime(f1,ac.currentTime+dur);
+  g.gain.setValueAtTime(vol,ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+dur);
+  o.connect(g).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime+dur+0.02);
+}
+function arpeggio(){ [400,500,600,800].forEach((f,i)=>setTimeout(()=>tone(f,f,0.14,0.25,'triangle'),i*100)); }
+const sPlant=()=>tone(300,400,0.05,0.12,'sine');
+const sEat=()=>tone(120,90,0.08,0.18,'square');
+const sWarn=()=>tone(250,250,0.1,0.2,'square');
+const sExtinct=()=>tone(80,40,0.5,0.3,'sawtooth');
+const sAdd=()=>tone(500,600,0.06,0.15,'sine');
+
+// ---------- СОСТОЯНИЕ ----------
+const DURATION=60;
+let running=false,timeLeft=DURATION,score=0,best=+(localStorage.getItem('eco-best')||0);
+let plants=[],preys=[],preds=[];
+let level=1,invadeT=0,shakeT=0,flashT=0,flashColor='#fff';
+let histPlant=[],histPrey=[],histPred=[];
+let creakT=0;
+
+function levelParams(){
+  if(level<=3) return {plants0:14,preys0:12,preds0:2,noise:0.15,invade:0};
+  if(level<=6) return {plants0:10,preys0:10,preds0:2,noise:0.3,invade:1};
+  return {plants0:8,preys0:10,preds0:3,noise:0.4,invade:2};
+}
+
+function rnd(a,b){ return a+Math.random()*(b-a); }
+
+function reset(){
+  const p=levelParams();
+  plants=[];preys=[];preds=[];
+  histPlant=[];histPrey=[];histPred=[];
+  for(let i=0;i<p.plants0;i++)plants.push({x:rnd(20,W-20),y:rnd(20,H-20),r:3+Math.random()*2,ph:Math.random()*6});
+  for(let i=0;i<p.preys0;i++)preys.push({x:rnd(20,W-20),y:rnd(20,H-20),r:4,ph:Math.random()*6,energy:rnd(0.7,1.1)});
+  for(let i=0;i<p.preds0;i++)preds.push({x:rnd(20,W-20),y:rnd(20,H-20),r:5,ph:Math.random()*6,energy:rnd(0.8,1.2)});
+  timeLeft=DURATION;score=0;invadeT=0;shakeT=0;flashT=0;
+  scoreEl.textContent='0';timeEl.textContent=DURATION;
+}
+
+function start(){
+  audio(); reset(); running=true;
+  overlay.classList.add('hidden');
+}
+function end(won){
+  running=false;
+  if(won){
+    // score: sum populations * stability
+    let sum=plants.length+preys.length+preds.length;
+    let stab=1;
+    // stability = 1 - normalized variance of population over time
+    function variance(arr){ if(arr.length<2)return 0; const m=arr.reduce((a,b)=>a+b,0)/arr.length; return arr.reduce((a,b)=>a+(b-m)*(b-m),0)/arr.length; }
+    const vp=variance(histPlant),vq=variance(histPrey),vr=variance(histPred);
+    const vavg=(vp+vq+vr)/3;
+    stab=Math.max(0,1-vavg/50);
+    score=Math.round(sum*10*(0.5+stab));
+    if(score>best){best=score;localStorage.setItem('eco-best',best);}
+    arpeggio();
+    finalEl.textContent='🏆 Score: '+score+' (биом жив!)';
+    startBtn.textContent='Заново';
+  }else{
+    sExtinct(); shakeT=0.8;
+    score=Math.round((plants.length+preys.length+preds.length)*5);
+    if(score>best){best=score;localStorage.setItem('eco-best',best);}
+    finalEl.textContent='☠ Вымирание. Score: '+score;
+    startBtn.textContent='Заново';
+  }
+  bestEl.textContent=best;
+  setTimeout(()=>{ overlay.classList.remove('hidden'); },900);
+}
+
+// ---------- ИГРОВОЙ ЦИКЛ ----------
+function spawnInvasion(){
+  const p=levelParams();
+  if(p.invade<=0)return;
+  // random invasion: burst of predators or drought (plant loss)
+  if(Math.random()<0.5){
+    for(let i=0;i<4;i++)preds.push({x:rnd(20,W-20),y:rnd(20,H-20),r:5,ph:Math.random()*6,energy:1});
+    flashColor='#f85149'; flashT=0.4;
+    sWarn();
+  }else{
+    // drought: kill 30% plants
+    plants=plants.filter(()=>Math.random()>0.3);
+    flashColor='#d29922'; flashT=0.4;
+    sWarn();
+  }
+}
+
+let lastT=0,simT=0;
+function tick(t){
+  requestAnimationFrame(tick);
+  if(!lastT)lastT=t;
+  let dt=(t-lastT)/1000; lastT=t;
+  if(dt>0.1)dt=0.1;
+  if(running){
+    timeLeft-=dt;
+    timeEl.textContent=Math.max(0,Math.ceil(timeLeft));
+    if(timeLeft<=0){ end(true); }
+    
+    simT+=dt;
+    const p=levelParams();
+    
+    // invasion timer
+    if(p.invade>0){
+      invadeT-=dt;
+      if(invadeT<=0){ spawnInvasion(); invadeT=rnd(12,20); }
+    }
+    
+    // --- SIMULATION (discrete events per frame) ---
+    // plants: grow (new plant appears)
+    if(plants.length<60 && Math.random()<1.5*dt){
+      const src=plants.length?plants[Math.floor(Math.random()*plants.length)]:null;
+      plants.push({x:src?Math.min(W-10,Math.max(10,src.x+rnd(-20,20))):rnd(20,W-20),
+                   y:src?Math.min(H-10,Math.max(10,src.y+rnd(-20,20))):rnd(20,H-20),
+                   r:3+Math.random()*2,ph:Math.random()*6});
+      sPlant();
+    }
+    // noise: random plant death
+    if(plants.length>0 && Math.random()<p.noise*0.3*dt){
+      plants.splice(Math.floor(Math.random()*plants.length),1);
+    }
+    
+    // preys: eat plants, reproduce, die
+    for(let i=preys.length-1;i>=0;i--){
+      const pr=preys[i];
+      pr.ph+=dt*2;
+      // find nearest plant
+      let best=-1,bd=1e9;
+      for(let j=0;j<plants.length;j++){
+        const dx=plants[j].x-pr.x,dy=plants[j].y-pr.y,d=dx*dx+dy*dy;
+        if(d<bd){bd=d;best=j;}
+      }
+      if(best>=0&&bd<500){
+        // move toward plant
+        const dx=plants[best].x-pr.x,dy=plants[best].y-pr.y,d=Math.sqrt(bd)||1;
+        pr.x+=dx/d*80*dt; pr.y+=dy/d*80*dt;
+        if(bd<100){
+          // eat
+          plants.splice(best,1);
+          pr.energy=Math.min(1.5,pr.energy+0.5);
+          sEat();
+        }
+      }
+      // energy drain
+      pr.energy-=0.07*dt;
+      // reproduce
+      if(pr.energy>1.0&&preys.length<40&&Math.random()<0.5*dt){
+        pr.energy-=0.6;
+        preys.push({x:pr.x+rnd(-10,10),y:pr.y+rnd(-10,10),r:4,ph:Math.random()*6,energy:0.5});
+      }
+      // die
+      if(pr.energy<=0){ preys.splice(i,1); }
+    }
+    
+    // preds: eat preys, reproduce, die
+    for(let i=preds.length-1;i>=0;i--){
+      const pd=preds[i];
+      pd.ph+=dt*1.5;
+      let best=-1,bd=1e9;
+      for(let j=0;j<preys.length;j++){
+        const dx=preys[j].x-pd.x,dy=preys[j].y-pd.y,d=dx*dx+dy*dy;
+        if(d<bd){bd=d;best=j;}
+      }
+      if(best>=0&&bd<900){
+        const dx=preys[best].x-pd.x,dy=preys[best].y-pd.y,d=Math.sqrt(bd)||1;
+        pd.x+=dx/d*110*dt; pd.y+=dy/d*110*dt;
+        if(bd<120){
+          preys.splice(best,1);
+          pd.energy=Math.min(1.5,pd.energy+0.7);
+          sEat();
+        }
+      }
+      pd.energy-=0.08*dt;
+      if(pd.energy>1.1&&preds.length<25&&Math.random()<0.3*dt){
+        pd.energy-=0.7;
+        preds.push({x:pd.x+rnd(-10,10),y:pd.y+rnd(-10,10),r:5,ph:Math.random()*6,energy:0.5});
+      }
+      if(pd.energy<=0){ preds.splice(i,1); }
+    }
+    
+    // keep in bounds
+    function bound(a){ for(const e of a){ e.x=Math.max(8,Math.min(W-8,e.x)); e.y=Math.max(8,Math.min(H-8,e.y)); } }
+    bound(plants);bound(preys);bound(preds);
+    
+    // predator floor: last predator gets energy boost
+    if(preds.length===1){ preds[0].energy=Math.max(preds[0].energy,0.5); }
+    // prey floor: last 2 preys get boost
+    if(preys.length<=2){ for(const pr of preys) pr.energy=Math.max(pr.energy,0.4); }
+    // extinction check (after 5s grace)
+    if(simT>5 && (plants.length===0||preys.length===0||preds.length===0)){ end(false); }
+    
+    // history for stability
+    if(Math.floor(simT*2)!==Math.floor((simT-dt)*2)){
+      histPlant.push(plants.length);histPrey.push(preys.length);histPred.push(preds.length);
+      if(histPlant.length>120){histPlant.shift();histPrey.shift();histPred.shift();}
+    }
+    
+    // warnings
+    creakT-=dt;
+    if((plants.length<5||preys.length<3||preds.length<2)&&creakT<=0){sWarn();creakT=1.5;}
+    
+    // HUD
+    nPlantEl.textContent=plants.length;
+    nPreyEl.textContent=preys.length;
+    nPredEl.textContent=preds.length;
+    nPlantEl.parentElement.className=plants.length<5?'danger':'';
+    nPreyEl.parentElement.className=preys.length<3?'danger':'';
+    nPredEl.parentElement.className=preds.length<2?'danger':'';
+    
+    if(shakeT>0)shakeT-=dt;
+    if(flashT>0)flashT-=dt;
+  }
+  draw();
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(shakeT>0)ctx.translate((Math.random()-0.5)*10*shakeT,(Math.random()-0.5)*10*shakeT);
+  
+  // flash
+  if(flashT>0){ ctx.fillStyle=flashColor; ctx.globalAlpha=flashT*0.3; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+  
+  // plants (green dots, slight pulse)
+  for(const p of plants){
+    const s=p.r+Math.sin(p.ph+performance.now()/300)*0.8;
+    ctx.fillStyle='#2ea043';
+    ctx.beginPath(); ctx.arc(p.x,p.y,s,0,7); ctx.fill();
+  }
+  // preys (yellow circles)
+  for(const p of preys){
+    const s=p.r+Math.sin(p.ph)*1;
+    ctx.fillStyle='#d29922';
+    ctx.beginPath(); ctx.arc(p.x,p.y,s,0,7); ctx.fill();
+  }
+  // preds (red triangles)
+  for(const p of preds){
+    const s=p.r+Math.sin(p.ph)*1;
+    ctx.fillStyle='#f85149';
+    ctx.save();
+    ctx.translate(p.x,p.y);
+    ctx.rotate(p.ph);
+    ctx.beginPath();
+    ctx.moveTo(0,-s*1.3); ctx.lineTo(s,s); ctx.lineTo(-s,s); ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+  
+  // mini charts at top
+  drawChart(10,8,histPlant,'#3fb950');
+  drawChart(10,26,histPrey,'#d29922');
+  drawChart(10,44,histPred,'#f85149');
+  
+  ctx.restore();
+}
+
+function drawChart(x,y,data,color){
+  const w=90,h=14;
+  ctx.fillStyle='rgba(255,255,255,0.06)';
+  ctx.fillRect(x,y,w,h);
+  if(data.length<2)return;
+  const max=Math.max(10,...data);
+  ctx.strokeStyle=color; ctx.lineWidth=1;
+  ctx.beginPath();
+  for(let i=0;i<data.length;i++){
+    const px=x+i/(data.length-1)*w;
+    const py=y+h-(data[i]/max)*h;
+    if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+  }
+  ctx.stroke();
+}
+
+// ---------- ВВОД ----------
+function addPlant(){ if(!running)return; audio(); sAdd();
+  plants.push({x:rnd(20,W-20),y:rnd(20,H-20),r:3+Math.random()*2,ph:Math.random()*6});
+  if(plants.length>60)plants.splice(0,plants.length-60);
+}
+function addPrey(){ if(!running)return; audio(); sAdd();
+  preys.push({x:rnd(20,W-20),y:rnd(20,H-20),r:4,ph:Math.random()*6,energy:1});
+  if(preys.length>40)preys.splice(0,preys.length-40);
+}
+function addPred(){ if(!running)return; audio(); sAdd();
+  preds.push({x:rnd(20,W-20),y:rnd(20,H-20),r:5,ph:Math.random()*6,energy:1});
+  if(preds.length>25)preds.splice(0,preds.length-25);
+}
+document.getElementById('bPlant').addEventListener('click',addPlant);
+document.getElementById('bPrey').addEventListener('click',addPrey);
+document.getElementById('bPred').addEventListener('click',addPred);
+startBtn.addEventListener('click',start);
+
+resize();
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
