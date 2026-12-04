@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Приливная тень (tidal-shadow)</title>
+<style>
+  :root { --bg:#0b0e14; --fg:#cfd8e3; --acc:#7dd3fc; --warn:#f87171; --dim:#3a4656; --good:#6ee7b7; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,monospace; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; flex-direction:column; }
+  #hud { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; font-size:13px; gap:6px; flex-wrap:wrap; }
+  #hud .val { color:var(--acc); font-weight:bold; }
+  #hud .bad { color:var(--warn); }
+  #timebar { height:8px; background:var(--dim); margin:0 12px 4px; border-radius:4px; overflow:hidden; }
+  #timebar i { display:block; height:100%; width:100%; background:var(--good); }
+  #hint { padding:0 12px 4px; font-size:11px; color:var(--dim); }
+  #cv { flex:1; width:100%; touch-action:none; display:block; }
+  #msg { position:fixed; left:50%; top:38%; transform:translate(-50%,-50%); text-align:center; z-index:5; background:rgba(11,14,20,.94); border:1px solid var(--dim); padding:22px 26px; border-radius:12px; max-width:88%; }
+  #msg h1 { font-size:20px; margin-bottom:8px; color:var(--acc); }
+  #msg p { font-size:13px; line-height:1.55; color:var(--fg); }
+  #msg button { margin-top:14px; background:var(--acc); color:#082030; border:0; padding:10px 22px; font-size:15px; border-radius:8px; font-weight:bold; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div>ур. <span class="val" id="lv">1</span></div>
+    <div>тень <span class="val" id="kt">0/20с</span></div>
+    <div>выходы <span class="val" id="out">0</span></div>
+    <div>фиксаций <span class="val" id="fix">0</span></div>
+    <div>счёт <span class="val" id="sc">0</span></div>
+  </div>
+  <div id="timebar"><i id="tfill"></i></div>
+  <div id="hint">удерживай палец на маятнике — фиксируй его. держи тень (полоса x) в пределах.</div>
+  <canvas id="cv"></canvas>
+</div>
+<div id="msg">
+  <h1>Приливная тень</h1>
+  <p>Цепочка маятников качается, основание наклоняется (прилив).<br>
+  <b>Удерживай палец</b> на маятнике — он закрепляется (остальные качаются).<br>
+  Держи <b>тень</b> (вертикальная проекция x-координат) в узкой полосе K секунд.<br>
+  На ур.5+ полоса движется, на ур.7+ две полосы и рывки наклона.</p>
+  <button id="start">Играть</button>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W,H;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W*dpr; cv.height = H*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- AUDIO ----------
+let AC=null, masterGain=null;
+function audio(){
+  if (AC) { if (AC.state==='suspended') AC.resume(); return; }
+  AC = new (window.AudioContext||window.webkitAudioContext)();
+  masterGain = AC.createGain(); masterGain.gain.value = 0.5; masterGain.connect(AC.destination);
+}
+function tone(f,dur,type,gain,slideTo){
+  if (!AC) return;
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type||'sine'; o.frequency.value=f;
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), AC.currentTime+dur);
+  g.gain.value=gain||0.05;
+  g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+dur);
+  o.connect(g); g.connect(masterGain);
+  o.start(); o.stop(AC.currentTime+dur+0.02);
+}
+const SFX = {
+  fix: () => tone(300,0.05,'square',0.05),
+  unfix: () => tone(400,0.05,'square',0.04),
+  out: () => tone(800,0.1,'sine',0.05,400),
+  jolt: () => tone(80,0.2,'sine',0.06),
+  arp: () => { [400,600,800].forEach((f,i)=>setTimeout(()=>tone(f,0.15,'sine',0.05), i*90)); },
+  lose: () => tone(100,0.4,'sine',0.06,50),
+};
+// per-pendulum tones (chorus)
+let pendTones = [];
+function buildTones(N){
+  pendTones.forEach(t=>{ try{t.osc.stop();}catch(e){} });
+  pendTones=[];
+  if (!AC) return;
+  for (let i=0;i<N;i++){
+    const f = 200 + i*(300/Math.max(1,N-1));
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type='sine'; o.frequency.value=f; g.gain.value=0.02;
+    o.connect(g); g.connect(masterGain); o.start();
+    pendTones.push({osc:o,gain:g,base:f});
+  }
+}
+function updateTones(fixed){
+  pendTones.forEach((t,i)=>{
+    t.gain.gain.value = fixed[i] ? 0.0 : 0.02;
+  });
+}
+
+// ---------- PERLIN-ish noise (1D value noise, smooth) ----------
+function makeNoise(seed){
+  let s = seed >>> 0;
+  const rnd = () => { s = (s*1664525+1013904223)>>>0; return s/4294967296; };
+  const tabs = []; for (let i=0;i<256;i++) tabs.push(rnd());
+  return function(x){
+    const xi = Math.floor(x), xf = x-xi;
+    const a = tabs[(xi&255)], b = tabs[((xi+1)&255)];
+    const u = xf*xf*(3-2*xf);
+    return (a + (b-a)*u) * 2 - 1; // -1..1
+  };
+}
+
+// ---------- GAME STATE ----------
+const G = {
+  running:false, level:1, score:0,
+  N:5, K:20, Wpx:50,
+  tInBand:0, exits:0, fixCount:0,
+  tilt:0, tiltAmp:5, tiltFreq:0.07,
+  bandCenter:0, bandDrift:0, bandDriftAmp:0,
+  twoBands:false, band2Center:0,
+  joltTimer:0, joltAmp:0, joltNext:0,
+  fixed:[], maxFix:1,
+  timeLeft:0,
+  pends:[],
+};
+let noise1, noise2, noise3;
+
+function levelParams(lv){
+  const p = {
+    N:5, K:20, Wpx:50, tiltAmp:5, tiltFreq:0.07,
+    bandDriftAmp:0, twoBands:false, maxFix:1, joltAmp:0, joltPeriod:0,
+  };
+  if (lv<=2) { p.N=5; p.K=20; p.Wpx=55; p.tiltAmp=5; }
+  else if (lv<=4) { p.N=6; p.K=25; p.Wpx=45; p.tiltAmp=10; p.tiltFreq=0.09; }
+  else if (lv<=6) { p.N=7; p.K=30; p.Wpx=40; p.tiltAmp=15; p.tiltFreq=0.11; p.bandDriftAmp=10; p.maxFix=2; }
+  else if (lv<=8) { p.N=8; p.K=35; p.Wpx=35; p.tiltAmp=20; p.tiltFreq=0.13; p.bandDriftAmp=12; p.twoBands=true; p.maxFix=3; p.joltAmp=10; p.joltPeriod=10; }
+  return p;
+}
+
+function startLevel(lv){
+  const p = levelParams(lv);
+  G.level=lv; G.N=p.N; G.K=p.K; G.Wpx=p.Wpx;
+  G.tiltAmp=p.tiltAmp; G.tiltFreq=p.tiltFreq;
+  G.bandDriftAmp=p.bandDriftAmp; G.twoBands=p.twoBands;
+  G.maxFix=p.maxFix; G.joltAmp=p.joltAmp; G.joltPeriod=p.joltPeriod;
+  G.tInBand=0; G.exits=0; G.fixCount=0;
+  G.timeLeft=G.K;
+  G.joltTimer=0; G.joltNext = p.joltPeriod ? (6+Math.random()*6) : 0;
+  noise1 = makeNoise(12345+lv*7);
+  noise2 = makeNoise(999+lv*13);
+  noise3 = makeNoise(555+lv*29);
+  // pendulums: lengths decreasing slightly, random phase
+  G.pends=[];
+  const baseL = Math.min(W,H)*0.09;
+  for (let i=0;i<p.N;i++){
+    G.pends.push({
+      L: baseL*(1 + i*0.12),
+      th: (Math.random()-0.5)*0.8,
+      w: 0,
+      fixed:false,
+    });
+  }
+  G.fixed = G.pends.map(()=>false);
+  G.bandCenter = W*0.5;
+  G.band2Center = W*0.35;
+  buildTones(p.N);
+  updateHUD();
+}
+
+// ---------- PHYSICS ----------
+function positions(){
+  // chain: each pendulum hangs from previous tip
+  let px = W/2, py = Math.min(H*0.18, 90);
+  const pts = [];
+  const tiltRad = G.tilt * Math.PI/180;
+  for (let i=0;i<G.N;i++){
+    const p = G.pends[i];
+    const th = p.fixed ? p.th : p.th;
+    px += p.L * Math.sin(th);
+    py += p.L * Math.cos(th);
+    pts.push({x:px, y:py});
+  }
+  return {baseX:W/2, baseY:Math.min(H*0.18,90), pts, tiltRad};
+}
+
+function stepPhysics(dt){
+  // tilt from noise (slow)
+  const t = performance.now()/1000;
+  let tilt = noise1(t*G.tiltFreq)*G.tiltAmp;
+  // jolt
+  if (G.joltAmp>0){
+    G.joltTimer += dt;
+    if (G.joltTimer >= G.joltNext){
+      G.joltTimer=0; G.joltNext = G.joltPeriod*(0.7+Math.random()*0.6);
+      G._jolt = (Math.random()<0.5?-1:1)*G.joltAmp;
+      SFX.jolt();
+    }
+    if (G._jolt!==undefined){
+      tilt += G._jolt;
+      // decay jolt over 2s
+      G._jolt *= Math.pow(0.05, dt);
+      if (Math.abs(G._jolt)<0.3) G._jolt=undefined;
+    }
+  }
+  G.tilt = tilt;
+
+  // band drift
+  if (G.bandDriftAmp>0){
+    G.bandCenter = W*0.5 + noise2(t*0.05)*G.bandDriftAmp;
+    if (G.twoBands) G.band2Center = W*0.5 + noise3(t*0.04+100)*G.bandDriftAmp - W*0.15;
+  } else {
+    G.bandCenter = W*0.5;
+    if (G.twoBands) G.band2Center = W*0.35;
+  }
+
+  // pendulum dynamics: d²θ/dt² = -(g/L)sinθ - c·dθ/dt + coupling to parent
+  const g=9.81;
+  for (let i=0;i<G.N;i++){
+    const p=G.pends[i];
+    if (p.fixed) continue;
+    const acc = -(g/(p.L*0.01)) * Math.sin(p.th) - 0.15*p.w;
+    p.w += acc*dt;
+    p.th += p.w*dt;
+  }
+}
+
+// ---------- INPUT (tap-hold to fix) ----------
+function localXY(e){
+  const r=cv.getBoundingClientRect();
+  const t = e.touches ? e.touches[0] : e;
+  return { x:t.clientX-r.left, y:t.clientY-r.top };
+}
+let heldIdx = -1;
+function onDown(e){
+  if (!G.running) return;
+  e.preventDefault();
+  const {x,y}=localXY(e);
+  const {pts}=positions();
+  let best=-1, bd=40;
+  for (let i=0;i<pts.length;i++){
+    const d=Math.hypot(pts[i].x-x, pts[i].y-y);
+    if (d<bd){ bd=d; best=i; }
+  }
+  if (best>=0 && !G.fixed[best]){
+    if (G.fixed.filter(Boolean).length < G.maxFix){
+      G.fixed[best]=true; G.pends[best].fixed=true; G.fixCount++;
+      SFX.fix(); updateTones(G.fixed);
+    }
+  }
+  heldIdx=best;
+}
+function onUp(e){
+  if (heldIdx>=0 && G.running){
+    G.fixed[heldIdx]=false; G.pends[heldIdx].fixed=false;
+    SFX.unfix(); updateTones(G.fixed);
+  }
+  heldIdx=-1;
+}
+cv.addEventListener('pointerdown', onDown);
+cv.addEventListener('pointerup', onUp);
+cv.addEventListener('pointerleave', onUp);
+cv.addEventListener('pointercancel', onUp);
+cv.addEventListener('contextmenu', e=>e.preventDefault());
+
+// ---------- BAND CHECK ----------
+function inBand(pts){
+  const cx=G.bandCenter, w=G.Wpx/2;
+  let ok = pts.every(p => Math.abs(p.x-cx)<w);
+  if (G.twoBands){
+    // two bands: all x must be within band1 OR band2, and at least one in each? 
+    // Simpler: mean of pts must be in band1 AND band2 must each contain >=1 pt
+    const c2=G.band2Center;
+    const in1 = pts.filter(p=>Math.abs(p.x-c1cx(p,cx))<w).length;
+    const in2 = pts.filter(p=>Math.abs(p.x-c2)<w).length;
+    ok = (in1>=1 && in2>=1);
+  }
+  return ok;
+}
+function c1cx(p,cx){ return cx; }
+
+// ---------- HUD ----------
+function updateHUD(){
+  document.getElementById('lv').textContent=G.level;
+  document.getElementById('kt').textContent=Math.floor(G.tInBand)+'/'+G.K+'с';
+  document.getElementById('out').textContent=G.exits;
+  document.getElementById('fix').textContent=G.fixCount;
+  document.getElementById('sc').textContent=G.score;
+  const frac = G.timeLeft/G.K;
+  const tf=document.getElementById('tfill');
+  tf.style.width=(frac*100)+'%';
+  tf.style.background = frac>0.3 ? 'var(--good)' : 'var(--warn)';
+}
+
+// ---------- RENDER ----------
+function render(){
+  ctx.clearRect(0,0,W,H);
+  const {baseX,baseY,pts,tiltRad}=positions();
+
+  // bands
+  const drawBand=(cx,label)=>{
+    const w=G.Wpx/2;
+    ctx.fillStyle='rgba(110,231,183,0.10)';
+    ctx.fillRect(cx-w,0,G.Wpx,H);
+    ctx.strokeStyle='rgba(110,231,183,0.5)';
+    ctx.setLineDash([4,6]); ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(cx-w,0); ctx.lineTo(cx-w,H); ctx.moveTo(cx+w,0); ctx.lineTo(cx+w,H); ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  drawBand(G.bandCenter);
+  if (G.twoBands) drawBand(G.band2Center);
+
+  // base tilt indicator
+  ctx.save();
+  ctx.translate(baseX,baseY);
+  ctx.rotate(tiltRad);
+  ctx.strokeStyle='var(--dim)'; ctx.strokeStyle='#3a4656'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.moveTo(-30,0); ctx.lineTo(30,0); ctx.stroke();
+  ctx.restore();
+
+  // chain
+  let prev={x:baseX,y:baseY};
+  for (let i=0;i<pts.length;i++){
+    ctx.strokeStyle = G.fixed[i] ? 'var(--acc)' : '#5a6a7a';
+    ctx.strokeStyle = G.fixed[i] ? '#7dd3fc' : '#5a6a7a';
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(prev.x,prev.y); ctx.lineTo(pts[i].x,pts[i].y); ctx.stroke();
+    // bob
+    ctx.beginPath();
+    ctx.arc(pts[i].x,pts[i].y, G.fixed[i]?9:7, 0, Math.PI*2);
+    ctx.fillStyle = G.fixed[i] ? '#7dd3fc' : '#cfd8e3';
+    ctx.fill();
+    ctx.strokeStyle='rgba(0,0,0,0.4)'; ctx.lineWidth=1; ctx.stroke();
+    prev=pts[i];
+  }
+  // shadow projection line (x of last bob)
+  const last=pts[pts.length-1];
+  ctx.strokeStyle='rgba(125,211,252,0.25)';
+  ctx.setLineDash([2,4]); ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(last.x,0); ctx.lineTo(last.x,H); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+// ---------- LOOP ----------
+let lastT=0, raf=null;
+function loop(ts){
+  if (!G.running) return;
+  const dt = Math.min(0.033,(ts-lastT)/1000||0.016); lastT=ts;
+  stepPhysics(dt);
+  const {pts}=positions();
+  const ok = inBand(pts);
+  if (ok){
+    G.tInBand += dt;
+    G.timeLeft = Math.max(0, G.K - G.tInBand);
+    if (G.tInBand>=G.K){
+      // level complete
+      const bonus = Math.max(0, 100 - G.exits*15 - G.fixCount*2);
+      G.score += Math.round(G.K*10) + bonus;
+      SFX.arp();
+      if (G.level>=8){
+        endGame(true);
+      } else {
+        G.level++;
+        startLevel(G.level);
+      }
+    }
+  } else {
+    if (G._wasInBand!==false){ G.exits++; SFX.out(); }
+    G._wasInBand=false;
+    // decay progress
+    G.tInBand = Math.max(0, G.tInBand - dt*0.5);
+    G.timeLeft = G.K - G.tInBand;
+    if (G.tInBand<=0 && G.exits>=6) endGame(false);
+  }
+  if (ok) G._wasInBand=true;
+  render();
+  updateHUD();
+  raf=requestAnimationFrame(loop);
+}
+
+function endGame(win){
+  G.running=false;
+  if (raf) cancelAnimationFrame(raf);
+  if (!win) SFX.lose();
+  const m=document.getElementById('msg');
+  m.querySelector('h1').textContent = win?'Победа!':'Провал';
+  m.querySelector('p').innerHTML = (win?'Все 8 уровней — тень удержана.':'Выход из полосы ×6. ')+'<br>Счёт: <b>'+G.score+'</b> (уровень '+G.level+')';
+  m.querySelector('button').textContent='Ещё раз';
+  m.style.display='block';
+}
+
+document.getElementById('start').addEventListener('click', ()=>{
+  audio();
+  document.getElementById('msg').style.display='none';
+  G.score=0;
+  startLevel(1);
+  G.running=true;
+  lastT=performance.now();
+  raf=requestAnimationFrame(loop);
+});
+
+// expose for testing
+window.__game = { get state(){ return {running:G.running, level:G.level, score:G.score, tInBand:G.tInBand, exits:G.exits, fixed:G.fixed.slice(), bandCenter:G.bandCenter, Wpx:G.Wpx}; } };
+</script>
+<script src="games-nav.js"></script>
+</body>
+</html>
