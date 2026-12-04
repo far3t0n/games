@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>⚡ Light Speed</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+<style>
+:root { --bg:#0a0a0f; --fg:#e0e0e0; --acc:#00ff88; --card:#1a1a2e; --border:#2a2a4a; --red:#ff4466; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+h1 { font-size:20px; margin-bottom:12px; color:var(--acc); }
+.game { background:var(--card); border:2px solid var(--border); border-radius:12px; padding:16px; max-width:400px; width:100%; }
+#status { text-align:center; margin-bottom:12px; font-size:14px; color:var(--fg); min-height:20px; }
+#score { text-align:center; font-size:28px; color:var(--acc); margin-bottom:8px; font-weight:bold; }
+#best { text-align:center; font-size:14px; color:#888; margin-bottom:12px; }
+.board {
+    position:relative; width:100%; aspect-ratio:1;
+    background:#0f0f1a; border-radius:50%; overflow:hidden;
+    border:3px solid var(--border); cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
+}
+.board:active { transform:scale(0.99); }
+#ring {
+    position:absolute; width:10%; height:10%;
+    border-radius:50%; background:rgba(0,255,136,0.15);
+    border:2px solid var(--acc);
+}
+#ring.hit {
+    background:rgba(0,255,136,0.4);
+    box-shadow:0 0 20px var(--acc);
+}
+#ring.miss {
+    background:rgba(255,68,102,0.3);
+    border-color:var(--red);
+    box-shadow:0 0 20px var(--red);
+}
+#feedback {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    font-size:48px; pointer-events:none; opacity:0;
+    transition:opacity 0.3s;
+}
+#feedback.show { opacity:1; }
+.btn { display:block; width:100%; padding:14px; margin-top:16px; background:var(--acc); color:var(--bg); border:none; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; }
+.btn:hover { opacity:0.9; }
+.btn:active { transform:scale(0.98); }
+.btn:disabled { opacity:0.4; cursor:default; }
+#combo { text-align:center; font-size:14px; color:#ffaa00; margin-top:4px; min-height:18px; }
+</style>
+</head>
+<body>
+<h1>⚡ Light Speed</h1>
+<div class="game">
+    <div id="score">0</div>
+    <div id="best">Лучший: 0</div>
+    <div id="status">Тапни, когда круг достигнет края!</div>
+    <div class="board" id="board">
+        <div id="ring"></div>
+        <div id="feedback"></div>
+    </div>
+    <div id="combo"></div>
+    <button class="btn" id="start">Старт</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+const board = document.getElementById('board');
+const ring = document.getElementById('ring');
+const scoreEl = document.getElementById('score');
+const bestEl = document.getElementById('best');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('start');
+const feedbackEl = document.getElementById('feedback');
+const comboEl = document.getElementById('combo');
+
+let score = 0;
+let best = parseInt(localStorage.getItem('lightspeed_best') || '0');
+let combo = 0;
+let running = false;
+let phase = 'idle'; // idle, growing, shrinking
+let ringSize = 10;
+let animId = null;
+let lastTime = 0;
+let speed = 1.2;
+
+const MIN = 10, MAX = 100, THRESHOLD = 18;
+
+function updateUI() {
+    scoreEl.textContent = score;
+    bestEl.textContent = 'Лучший: ' + best;
+    comboEl.textContent = combo > 1 ? '🔥 Combo x' + combo : '';
+}
+
+function showFeedback(ok) {
+    feedbackEl.textContent = ok ? '✅' : '❌';
+    feedbackEl.style.color = ok ? 'var(--acc)' : 'var(--red)';
+    feedbackEl.classList.add('show');
+    setTimeout(() => feedbackEl.classList.remove('show'), 300);
+}
+
+function updateRing() {
+    ring.style.width = ringSize + '%';
+    ring.style.height = ringSize + '%';
+}
+
+function gameLoop(ts) {
+    if (!running) return;
+    if (!lastTime) lastTime = ts;
+    const dt = Math.min((ts - lastTime) / 1000, 0.1);
+    lastTime = ts;
+
+    if (phase === 'growing') {
+        ringSize += 60 * speed * dt;
+        if (ringSize >= MAX) {
+            ringSize = MAX;
+            updateRing();
+            handleMiss();
+            return;
+        }
+    } else if (phase === 'shrinking') {
+        ringSize -= 80 * speed * dt;
+        if (ringSize <= MIN) {
+            ringSize = MIN;
+            updateRing();
+            handleMiss();
+            return;
+        }
+    }
+    updateRing();
+    animId = requestAnimationFrame(gameLoop);
+}
+
+function handleTap() {
+    if (!running || phase === 'idle') return;
+    const distFromEdge = Math.abs(ringSize - MAX);
+    const distFromCenter = Math.abs(ringSize - MIN);
+
+    if (distFromEdge <= THRESHOLD || distFromCenter <= THRESHOLD) {
+        const accuracy = distFromEdge <= THRESHOLD ? distFromEdge : distFromCenter;
+        const points = Math.max(1, Math.round(20 - accuracy));
+        score += points;
+        combo++;
+        speed = 1.2 + score * 0.01;
+        showFeedback(true);
+        ring.classList.add('hit');
+        setTimeout(() => ring.classList.remove('hit'), 200);
+        phase = 'shrinking';
+        lastTime = 0;
+        if (score > best) {
+            best = score;
+            localStorage.setItem('lightspeed_best', best);
+        }
+    } else {
+        handleMiss();
+    }
+    updateUI();
+}
+
+function handleMiss() {
+    combo = 0;
+    showFeedback(false);
+    ring.classList.add('miss');
+    phase = 'idle';
+    updateUI();
+    setTimeout(() => {
+        if (!running) return;
+        ring.classList.remove('miss');
+        phase = 'growing';
+        ringSize = MIN;
+        lastTime = 0;
+        updateRing();
+        animId = requestAnimationFrame(gameLoop);
+    }, 400);
+}
+
+function start() {
+    score = 0;
+    combo = 0;
+    speed = 1.2;
+    running = true;
+    phase = 'growing';
+    ringSize = MIN;
+    lastTime = 0;
+    ring.className = '';
+    updateRing();
+    updateUI();
+    statusEl.textContent = 'Тапни в край!';
+    startBtn.disabled = true;
+    startBtn.textContent = 'Идёт...';
+    animId = requestAnimationFrame(gameLoop);
+}
+
+function stop() {
+    running = false;
+    if (animId) cancelAnimationFrame(animId);
+    phase = 'idle';
+    statusEl.textContent = 'Конец. Score: ' + score;
+    startBtn.disabled = false;
+    startBtn.textContent = 'Ещё раз';
+    updateUI();
+}
+
+startBtn.addEventListener('click', () => {
+    if (!running) start();
+});
+
+board.addEventListener('click', handleTap);
+board.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    handleTap();
+}, { passive: false });
+
+document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'Enter') {
+        e.preventDefault();
+        if (!running) start();
+        else handleTap();
+    }
+});
+
+updateUI();
+</script>
+</body>
+</html>
