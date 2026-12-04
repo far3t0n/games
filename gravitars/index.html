@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Гравитары — смена знака G</title>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --dim:#7d8590; --acc:#58a6ff; --good:#3fb950; --bad:#f85149; --warn:#d29922; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:var(--bg); color:var(--fg); overflow:hidden; touch-action:manipulation; }
+  body { font-family:system-ui,-apple-system,sans-serif; display:flex; flex-direction:column; align-items:center; }
+  #hud { width:100%; max-width:640px; display:flex; justify-content:space-between; padding:10px 14px 2px; font-size:14px; color:var(--dim); }
+  #hud b { color:var(--fg); font-size:17px; }
+  #glabel { font-size:20px; font-weight:800; transition:color .15s; }
+  #glabel.pos { color:var(--acc); }
+  #glabel.neg { color:var(--bad); }
+  #wrap { position:relative; width:100%; max-width:640px; flex:1; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; touch-action:none; }
+  #hint { padding:4px 0 10px; font-size:13px; color:var(--dim); text-align:center; }
+  #overlay { position:fixed; inset:0; background:rgba(13,17,23,.9); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; z-index:10; padding:20px; }
+  #overlay h1 { font-size:26px; font-weight:700; }
+  #overlay p { color:var(--dim); font-size:14px; text-align:center; max-width:340px; line-height:1.6; }
+  #overlay p b { color:var(--fg); }
+  #overlay .big { font-size:38px; color:var(--acc); font-weight:800; }
+  #overlay button { margin-top:8px; background:var(--acc); color:#0d1117; border:0; border-radius:10px; padding:12px 36px; font-size:17px; font-weight:700; cursor:pointer; }
+  #overlay button:active { transform:scale(.97); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>Score <b id="score">0</b></div>
+  <div>Best <b id="best">0</b></div>
+  <div id="gwrap">G <b id="glabel" class="pos">+</b></div>
+  <div>Ур. <b id="level">1</b></div>
+  <div>Окна <b id="windows">0/3</b></div>
+  <div>⏱ <b id="timer">—</b></div>
+</div>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="hint">Тап — сменить знак G (притяжение ↔ отталкивание). Проведи A через окно.</div>
+<div id="overlay">
+  <h1>🪐 Гравитары</h1>
+  <p>Два тела притягиваются. <b>Тап</b> — смена знака G:<br>G>0 — притяжение, G<0 — отталкивание.<br>Управляй <b>законом</b>, а не телом.<br>Проведи тело A через <b>вращающееся окно</b> вокруг B.<br>Столкновение A с B — конец.</p>
+  <div class="big" id="finalScore"></div>
+  <button id="startBtn">Играть</button>
+</div>
+<script src="../games-nav.js"></script>
+<script>
+(function(){
+"use strict";
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const scoreEl=document.getElementById('score'), bestEl=document.getElementById('best'),
+      levelEl=document.getElementById('level'), winEl=document.getElementById('windows'),
+      timerEl=document.getElementById('timer'),
+      gwrap=document.getElementById('glabel'),
+      overlay=document.getElementById('overlay'), finalEl=document.getElementById('finalScore'),
+      startBtn=document.getElementById('startBtn');
+
+const S = {
+  running:false, over:false,
+  score:0, best:+(localStorage.getItem('gravitars_best')||0),
+  level:1, windowsDone:0, timeLeft:null,
+  gSign:1, gTarget:1, gMag:1, // gMag: current effective |G| (4 modes at high levels)
+  modeIdx:0,
+  t:0,
+  A:{x:0,y:0,vx:0,vy:0}, B:{x:0,y:0},
+  trail:[],
+  winAngle:0, winSpeed:0, winArc:40*Math.PI/180, winRadius:0,
+  win2Angle:0, // second window for double-window levels
+  flash:0, flashBad:0,
+  W:0, H:0, dpr:1,
+};
+bestEl.textContent = S.best;
+
+function resize(){
+  const wrap=document.getElementById('wrap');
+  const w=Math.min(wrap.clientWidth, 640), h=wrap.clientHeight;
+  S.dpr = window.devicePixelRatio||1;
+  cv.width = w*S.dpr; cv.height = h*S.dpr;
+  cv.style.width = w+'px'; cv.style.height = h+'px';
+  S.W=w; S.H=h;
+  ctx.setTransform(S.dpr,0,0,S.dpr,0,0);
+  S.B.x = S.W*0.5; S.B.y = S.H*0.5;
+  S.winRadius = Math.min(S.W,S.H)*0.32;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- Audio ----------
+let AC=null, oscNode=null, oscGain=null, humGain=null;
+function audioInit(){
+  if(AC) return;
+  try{
+    AC = new (window.AudioContext||window.webkitAudioContext)();
+    // continuous pitch: approaches = rising
+    oscNode = AC.createOscillator(); oscGain = AC.createGain();
+    oscNode.type='sine'; oscNode.frequency.value=300;
+    oscGain.gain.value=0;
+    oscNode.connect(oscGain).connect(AC.destination);
+    oscNode.start();
+  }catch(e){}
+}
+function blip(freq, dur, type, vol){
+  if(!AC) return;
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type||'sine'; o.frequency.value=freq;
+  g.gain.setValueAtTime(vol||0.25, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+  o.connect(g).connect(AC.destination);
+  o.start(); o.stop(AC.currentTime+dur);
+}
+function noiseBurst(dur, vol){
+  if(!AC) return;
+  const n=AC.sampleRate*dur, buf=AC.createBuffer(1,n,AC.sampleRate), d=buf.getChannelData(0);
+  for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
+  const src=AC.createBufferSource(), g=AC.createGain();
+  src.buffer=buf; g.gain.value=vol||0.3;
+  src.connect(g).connect(AC.destination); src.start();
+}
+function arp(freqs, gap){
+  if(!AC) return;
+  freqs.forEach((f,i)=> setTimeout(()=>blip(f,0.18,'triangle',0.22), i*(gap||90)));
+}
+function gFlipSound(){
+  if(S.gSign>0) blip(100,0.12,'square',0.2);
+  else blip(400,0.12,'square',0.2);
+}
+function setApproachPitch(r, rMin, rMax){
+  if(!oscNode) return;
+  const t = Math.max(0, Math.min(1, 1-(r-rMin)/(rMax-rMin)));
+  oscNode.frequency.setTargetAtTime(200+600*t, AC.currentTime, 0.05);
+  oscGain.gain.setTargetAtTime(0.04+0.10*t, AC.currentTime, 0.05);
+}
+function mutePitch(){ if(oscGain) oscGain.gain.setTargetAtTime(0, AC.currentTime, 0.05); }
+
+// ---------- Level params ----------
+function levelParams(lv){
+  // returns { arcDeg, winSpeed, delay, double, modes }
+  if(lv<=2) return { arcDeg:40, winSpeed:0.2, delay:0,    double:false, modes:1 };
+  if(lv<=4) return { arcDeg:30, winSpeed:0.4, delay:0.2, double:false, modes:1 };
+  if(lv<=6) return { arcDeg:25, winSpeed:0.6, delay:0.2, double:true,  modes:1 };
+  return         { arcDeg:20, winSpeed:0.8, delay:0.25,double:true,  modes:4 };
+}
+const G_MAGS = [1, 0.5, 1, 0.5]; // cycling magnitudes in 4-mode levels
+
+function startLevel(lv){
+  const p = levelParams(lv);
+  S.level = lv;
+  S.windowsDone = 0;
+  S.winArc = p.arcDeg*Math.PI/180;
+  S.winSpeed = p.winSpeed;
+  S.winDelay = p.delay;
+  S.doubleWin = p.double;
+  S.modes = p.modes;
+  S.winAngle = Math.random()*Math.PI*2;
+  S.win2Angle = S.winAngle + Math.PI*0.7;
+  S.timeLeft = lv>=7 ? 60 : null;
+  S.gSign = 1; S.gTarget=1; S.gMag=1; S.modeIdx=0;
+  // initial orbit: circular around B
+  const r = S.winRadius*0.55;
+  const v = Math.sqrt(600/r); // circular speed for G=1 scale
+  S.A.x = S.B.x - r; S.A.y = S.B.y;
+  S.A.vx = 0; S.A.vy = v; // circular orbit
+  S.trail = [];
+  S.flash=0; S.flashBad=0;
+  levelEl.textContent = lv;
+  winEl.textContent = '0/3';
+  timerEl.textContent = S.timeLeft!=null ? S.timeLeft : '—';
+  updateGLabel();
+}
+function updateGLabel(){
+  const s = S.gSign >= 0 ? '+' : '−';
+  gwrap.textContent = s + (S.gMag < 1 ? '½' : '');
+  gwrap.className = S.gSign >= 0 ? 'pos' : 'neg';
+}
+
+function start(){
+  audioInit();
+  if(AC && AC.state==='suspended') AC.resume();
+  S.score = 0; S.over=false; S.running=true;
+  scoreEl.textContent = 0;
+  startLevel(1);
+  overlay.classList.add('hidden');
+}
+startBtn.addEventListener('click', start);
+
+function gameOver(){
+  S.running=false; S.over=true;
+  mutePitch();
+  noiseBurst(0.3,0.3);
+  blip(60,0.5,'sawtooth',0.25);
+  if(S.score > S.best){ S.best=S.score; localStorage.setItem('gravitars_best', S.best); bestEl.textContent=S.best; }
+  finalEl.textContent = 'Score: '+S.score;
+  startBtn.textContent = 'Ещё раз';
+  setTimeout(()=>overlay.classList.remove('hidden'), 700);
+}
+
+// ---------- Input ----------
+function doFlip(x, y){
+  if(!S.running) return;
+  S.gTarget = -S.gTarget;
+  if(S.modes===4){ S.modeIdx=(S.modeIdx+1)%4; S.gMag = G_MAGS[S.modeIdx]; }
+  gFlipSound();
+  updateGLabel();
+}
+cv.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  const r=cv.getBoundingClientRect();
+  doFlip(e.clientX-r.left, e.clientY-r.top);
+});
+
+// ---------- Physics ----------
+const G_SCALE = 600; // tuned so circular orbit v = sqrt(G_SCALE/r)
+const DT = 1/60;
+let acc=0, last=performance.now();
+
+function physicsStep(){
+  // G sign transitions smoothly over S.winDelay seconds
+  if(S.gSign !== S.gTarget){
+    const step = DT / (S.winDelay > 0 ? S.winDelay : 0.01);
+    if(S.gSign < S.gTarget) S.gSign = Math.min(S.gTarget, S.gSign + step);
+    else S.gSign = Math.max(S.gTarget, S.gSign - step);
+  }
+  const g = S.gSign * S.gMag;
+  const dx = S.A.x - S.B.x, dy = S.A.y - S.B.y;
+  let r2 = dx*dx + dy*dy;
+  let r = Math.sqrt(r2);
+  if(r < 6) r = 6;
+  const a = G_SCALE * g / (r2*r); // g/m^2
+  S.A.vx += a*dx*DT;
+  S.A.vy += a*dy*DT;
+  S.A.x += S.A.vx*DT;
+  S.A.y += S.A.vy*DT;
+
+  // trail
+  S.trail.push({x:S.A.x, y:S.A.y});
+  if(S.trail.length>90) S.trail.shift();
+
+  // window rotation
+  S.winAngle += S.winSpeed*DT;
+  S.win2Angle += S.winSpeed*0.85*DT;
+
+  // collision A-B
+  r2 = dx*dx+dy*dy;
+  r = Math.sqrt(r2);
+  if(r < 14){ gameOver(); return; }
+
+  // window check: A inside annulus around B and angle within arc
+  const inAnn = Math.abs(r - S.winRadius) < 22;
+  if(inAnn){
+    let aRel = Math.atan2(S.A.y - S.B.y, S.A.x - S.B.x) - S.winAngle;
+    aRel = Math.atan2(Math.sin(aRel), Math.cos(aRel));
+    if(Math.abs(aRel) < S.winArc/2){
+      // if double window, also check second
+      if(S.doubleWin){
+        let aRel2 = Math.atan2(S.A.y - S.B.y, S.A.x - S.B.x) - S.win2Angle;
+        aRel2 = Math.atan2(Math.sin(aRel2), Math.cos(aRel2));
+        if(Math.abs(aRel2) < S.winArc/2){
+          windowPass();
+        }
+      } else {
+        windowPass();
+      }
+    }
+  }
+  // pitch by approach
+  setApproachPitch(r, 40, S.winRadius*1.6);
+
+  // out of bounds far away = game over (escapes)
+  if(S.A.x < -80 || S.A.x > S.W+80 || S.A.y < -80 || S.A.y > S.H+80){
+    gameOver();
+  }
+
+  // timer
+  if(S.timeLeft != null){
+    S.timeLeft -= DT;
+    if(S.timeLeft <= 10 && S.timeLeft > 0){
+      timerEl.textContent = Math.ceil(S.timeLeft);
+      if(Math.abs(S.timeLeft - Math.ceil(S.timeLeft)) < DT){ blip(800,0.05,'sine',0.15); }
+    }
+    if(S.timeLeft <= 0){ gameOver(); }
+  }
+}
+
+let winCooldown = 0;
+function windowPass(){
+  if(winCooldown > 0) return;
+  winCooldown = 0.5;
+  S.windowsDone++;
+  winEl.textContent = S.windowsDone + '/3';
+  S.flash = 1;
+  arp([400,600,800], 90);
+  S.score += 100;
+  scoreEl.textContent = S.score;
+  if(S.windowsDone >= 3){
+    // next level
+    S.score += 50; // level bonus
+    scoreEl.textContent = S.score;
+    arp([500,700,900,1100], 100);
+    startLevel(S.level+1);
+  }
+}
+
+// ---------- Render ----------
+function render(){
+  ctx.clearRect(0,0,S.W,S.H);
+  // background grid
+  ctx.strokeStyle = 'rgba(88,166,255,0.05)';
+  ctx.lineWidth = 1;
+  const gs = 40;
+  for(let x=gs; x<S.W; x+=gs){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,S.H); ctx.stroke(); }
+  for(let y=gs; y<S.H; y+=gs){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(S.W,y); ctx.stroke(); }
+
+  // ring (orbit guide)
+  ctx.strokeStyle = 'rgba(125,133,144,0.25)';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4,6]);
+  ctx.beginPath(); ctx.arc(S.B.x, S.B.y, S.winRadius, 0, Math.PI*2); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // window arc(s)
+  const drawWin = (ang, good) => {
+    ctx.strokeStyle = good ? '#3fb950' : 'rgba(63,185,80,0.55)';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(S.B.x, S.B.y, S.winRadius, ang - S.winArc/2, ang + S.winArc/2);
+    ctx.stroke();
+    // end markers
+    ctx.fillStyle = good ? '#3fb950' : 'rgba(63,185,80,0.7)';
+    for(const s of [-1,1]){
+      const ea = ang + s*S.winArc/2;
+      ctx.beginPath();
+      ctx.arc(S.B.x + S.winRadius*Math.cos(ea), S.B.y + S.winRadius*Math.sin(ea), 4, 0, Math.PI*2);
+      ctx.fill();
+    }
+  };
+  drawWin(S.winAngle, true);
+  if(S.doubleWin) drawWin(S.win2Angle, false);
+
+  // trail
+  for(let i=0;i<S.trail.length;i++){
+    const t = i/S.trail.length;
+    ctx.fillStyle = `rgba(88,166,255,${0.35*t})`;
+    ctx.beginPath();
+    ctx.arc(S.trail[i].x, S.trail[i].y, 2+2*t, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // B (central body)
+  ctx.fillStyle = '#e6edf3';
+  ctx.beginPath(); ctx.arc(S.B.x, S.B.y, 10, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = 'rgba(230,237,243,0.2)';
+  ctx.beginPath(); ctx.arc(S.B.x, S.B.y, 15, 0, Math.PI*2); ctx.fill();
+
+  // A (player body)
+  const gcol = S.gSign>0 ? '#58a6ff' : '#f85149';
+  ctx.fillStyle = gcol;
+  ctx.beginPath(); ctx.arc(S.A.x, S.A.y, 8, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = gcol; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(S.A.x, S.A.y, 12, 0, Math.PI*2); ctx.stroke();
+
+  // flash
+  if(S.flash > 0){
+    ctx.fillStyle = `rgba(63,185,80,${0.25*S.flash})`;
+    ctx.fillRect(0,0,S.W,S.H);
+    S.flash = Math.max(0, S.flash - 0.04);
+  }
+}
+
+// ---------- Loop ----------
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now-last)/1000);
+  last = now;
+  if(S.running){
+    acc += dt;
+    let n=0;
+    while(acc >= DT && n < 4){ physicsStep(); acc -= DT; n++; }
+    if(winCooldown > 0) winCooldown -= dt;
+    updateGLabel();
+  }
+  render();
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
