@@ -33,6 +33,14 @@
   #score { color: #8ff0c8; }
   #caught .val { color: #ffd27e; }
   #timer { color: #ff9d7e; }
+  #combo { color: #ffd27e; display: none; }
+  #combo.active { display: inline; animation: comboPulse 0.3s ease; }
+  @keyframes comboPulse { 0% { transform: scale(1.3); } 100% { transform: scale(1); } }
+  #best { color: #8a94b0; font-size: 13px; }
+  #hud { pointer-events: none; }
+  #hud .hud-item { pointer-events: auto; }
+  #btn-pause { cursor: pointer; color: #9fb4e0; }
+  #btn-pause:active { background: #243a66; }
   #canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   #overlay {
     position: absolute; inset: 0;
@@ -40,7 +48,9 @@
     align-items: center; justify-content: center;
     background: rgba(5,8,16,0.85);
     z-index: 20; text-align: center; padding: 20px;
+    animation: ovFadeIn 0.25s ease-out;
   }
+  @keyframes ovFadeIn { from { opacity: 0; } to { opacity: 1; } }
   #overlay.hidden { display: none; }
   #overlay h1 { font-size: 30px; margin-bottom: 10px; color: #7ec8ff; }
   #overlay p { font-size: 15px; line-height: 1.5; max-width: 340px; color: #aab6d0; margin-bottom: 8px; }
@@ -50,8 +60,36 @@
     background: #1b2a4a; color: #cfe4ff;
     border: 1px solid #3a5a9a; border-radius: 10px;
     font-size: 17px; padding: 12px 30px; cursor: pointer;
+    transition: background 0.15s, box-shadow 0.2s, transform 0.1s;
+    box-shadow: 0 0 0 rgba(126,200,255,0);
   }
-  #overlay button:active { background: #243a66; }
+  #overlay button:hover { background: #24406e; box-shadow: 0 0 18px rgba(126,200,255,0.35); }
+  #overlay button:active { background: #243a66; transform: scale(0.97); }
+  #btn-pause { transition: background 0.15s; }
+  #btn-pause:active { background: #243a66; }
+  #timebar {
+    position: absolute; top: 0; left: 0;
+    height: 3px; width: 100%;
+    background: linear-gradient(90deg, #7ec8ff, #8ff0c8);
+    z-index: 15; pointer-events: none;
+    transition: width 0.25s linear;
+    box-shadow: 0 0 8px rgba(126,200,255,0.5);
+  }
+  #timebar.low { background: linear-gradient(90deg, #ff9d7e, #ff6050); box-shadow: 0 0 10px rgba(255,96,80,0.6); }
+  #timebar.crit { animation: timebarPulse 0.9s ease-in-out infinite; }
+  @keyframes timebarPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+  .hud-item.combo-hot { animation: comboHot 1s ease-in-out infinite; }
+  @keyframes comboHot { 0%, 100% { box-shadow: 0 0 0 rgba(255,210,126,0); } 50% { box-shadow: 0 0 14px rgba(255,210,126,0.55); } }
+  #menu-badge {
+    margin-top: 14px; padding: 5px 12px;
+    background: rgba(10,14,26,0.7);
+    border: 1px solid rgba(120,140,200,0.3);
+    border-radius: 8px; font-size: 13px; color: #8a94b0;
+    font-variant-numeric: tabular-nums;
+  }
+  #menu-badge.hidden { display: none; }
+  .hud-item.flash { animation: hudFlash 0.35s ease-out; }
+  @keyframes hudFlash { 0% { transform: scale(1.18); } 100% { transform: scale(1); } }
 </style>
 </head>
 <body>
@@ -61,8 +99,12 @@
     <div class="hud-item">счёт <span id="score" class="val">0</span></div>
     <div class="hud-item">поймано <span id="caught" class="val">0/0</span></div>
     <div class="hud-item">⏱ <span id="timer" class="val">0</span></div>
+    <div class="hud-item" id="combo">×<span id="combo-n" class="val">0</span></div>
+    <div class="hud-item" id="best">🏆 <span id="best-n" class="val">0</span></div>
+    <div class="hud-item hud-btn" id="btn-pause" role="button" tabindex="0">⏸</div>
   </div>
   <canvas id="canvas"></canvas>
+  <div id="timebar"></div>
   <div id="overlay">
     <h1>Спящие клетки</h1>
     <p>Все клетки на поле дрейфуют. <b>Пара из них спит</b> — почти не двигается. На фоне общего движения их почти не видно. Найди и тапни <b>только спящих</b>.</p>
@@ -70,6 +112,7 @@
     <div class="big" id="ov-big"></div>
     <p id="ov-sub"></p>
     <button id="ov-btn">Играть</button>
+    <div id="menu-badge" class="hidden">🏆 рекорд: <span id="menu-best">0</span></div>
   </div>
 </div>
 <script src="../games-nav.js"></script>
@@ -85,24 +128,94 @@
   const ovBig = document.getElementById('ov-big');
   const ovSub = document.getElementById('ov-sub');
   const ovBtn = document.getElementById('ov-btn');
+  const comboEl = document.getElementById('combo');
+  const comboN = document.getElementById('combo-n');
+  const bestN = document.getElementById('best-n');
+  const btnPause = document.getElementById('btn-pause');
+  const timebar = document.getElementById('timebar');
 
   let W = 0, H = 0, DPR = 1;
+
+  // adaptive cell base radius: bigger on phones (fat fingers), capped on desktop
+  function cellBaseR() {
+    const mq = (typeof matchMedia !== 'undefined') ? matchMedia('(pointer: coarse)') : null;
+    if (mq && mq.matches) return Math.max(12, Math.min(15, Math.min(W, H) * 0.022));
+    return Math.max(9, Math.min(12, Math.min(W, H) * 0.016));
+  }
+  let cellR = 10;
+
+  // precomputed vignette (dark edges) — drawn every frame, cheap
+  let vignette = null;
+  function initVignette() {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42, W / 2, H / 2, Math.max(W, H) * 0.72);
+    g.addColorStop(0, 'rgba(5,8,16,0)');
+    g.addColorStop(1, 'rgba(3,5,12,0.55)');
+    vignette = g;
+  }
+  function drawVignette() {
+    if (!vignette) return;
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ambient background motes (deep layer, slow drift)
+  const ambient = [];
+  function initAmbient() {
+    ambient.length = 0;
+    const n = Math.max(18, Math.min(34, Math.floor((W * H) / 28000)));
+    for (let i = 0; i < n; i++) {
+      ambient.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: 0.8 + Math.random() * 1.6,
+        vx: (Math.random() - 0.5) * 7,
+        vy: (Math.random() - 0.5) * 7,
+        tw: Math.random() * Math.PI * 2,
+        tws: 0.4 + Math.random() * 0.9,
+      });
+    }
+  }
+  function stepAmbient(dt) {
+    for (const a of ambient) {
+      a.x += a.vx * dt;
+      a.y += a.vy * dt;
+      a.tw += a.tws * dt;
+      if (a.x < -4) a.x = W + 4; else if (a.x > W + 4) a.x = -4;
+      if (a.y < -4) a.y = H + 4; else if (a.y > H + 4) a.y = -4;
+    }
+  }
+  function drawAmbient() {
+    for (const a of ambient) {
+      const al = 0.10 + 0.09 * Math.sin(a.tw);
+      ctx.globalAlpha = al;
+      ctx.fillStyle = '#7ea8ff';
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, a.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = window.innerWidth; H = window.innerHeight;
     canvas.width = W * DPR; canvas.height = H * DPR;
     canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    cellR = cellBaseR();
+    initAmbient();
+    initVignette();
   }
   window.addEventListener('resize', resize);
   resize();
 
   // ---------- audio ----------
   let AC = null;
-  function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); return AC; }
+  function audio() { try { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } catch(e) { AC = null; } return AC; }
   function beep(freq, dur, type, gain, slideTo) {
     try {
       const ac = audio();
+      if (!ac) return;
       const o = ac.createOscillator(), g = ac.createGain();
       o.type = type || 'sine'; o.frequency.value = freq;
       if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
@@ -113,6 +226,7 @@
     } catch (e) {}
   }
   let noiseNode = null;
+  let droneNodes = null;
   function startNoise() {
     try {
       stopNoise();
@@ -120,7 +234,6 @@
       const bufSize = 2 * ac.sampleRate;
       const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
       const data = buf.getChannelData(0);
-      // pink-ish: lowpass white noise
       let b0=0,b1=0,b2=0;
       for (let i = 0; i < bufSize; i++) {
         const w = Math.random()*2-1;
@@ -133,21 +246,278 @@
       noiseNode.connect(g); g.connect(ac.destination);
       noiseNode.start();
     } catch (e) {}
+    startDrone();
   }
-  function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } }
+  function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } stopDrone(); }
+
+  // ambient drone: two detuned sine oscillators + slow LFO on gain — deep atmosphere
+  function startDrone() {
+    try {
+      stopDrone();
+      const ac = audio();
+      if (!ac) return;
+      const o1 = ac.createOscillator(), o2 = ac.createOscillator();
+      o1.type = 'sine'; o2.type = 'sine';
+      o1.frequency.value = 55;   // A1 — deep root
+      o2.frequency.value = 55.5; // slight detune → beating
+      const lfo = ac.createOscillator();
+      lfo.type = 'sine'; lfo.frequency.value = 0.08; // ~12.5s cycle — slow breath
+      const lfoGain = ac.createGain(); lfoGain.gain.value = 0.012;
+      lfo.connect(lfoGain);
+      const g = ac.createGain(); g.gain.value = 0.028;
+      lfoGain.connect(g.gain);
+      o1.connect(g); o2.connect(g);
+      g.connect(ac.destination);
+      o1.start(); o2.start(); lfo.start();
+      droneNodes = { o1, o2, lfo, g };
+    } catch (e) { droneNodes = null; }
+  }
+  function stopDrone() {
+    if (!droneNodes) return;
+    try {
+      droneNodes.o1.stop(); droneNodes.o2.stop(); droneNodes.lfo.stop();
+      droneNodes.g.disconnect();
+    } catch (e) {}
+    droneNodes = null;
+  }
   const sfx = {
     catch: () => beep(800, 0.1, 'sine', 0.15, 1200),
     err: () => beep(150, 0.15, 'sawtooth', 0.15),
     round: () => { [400,500,650,800].forEach((f,i) => setTimeout(() => beep(f, 0.09, 'sine', 0.13), i*60)); },
     wake: () => beep(300, 0.12, 'triangle', 0.08, 200),
+    hint: () => { beep(1200, 0.15, 'sine', 0.08, 1800); },
   };
+
+  // ---------- haptics (mobile) ----------
+  function haptic(pattern) {
+    try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) {}
+  }
 
   // ---------- state ----------
   let level = 1, score = 0;
-  let cells = [];   // {x,y, sleeping, phase, amp, speed, dx,dy}
+  let best = +(localStorage.getItem('sleeper-best') || 0);
+  let cells = [];
   let toCatch = 0, caught = 0;
   let state = 'menu';
+  let paused = false;
   let roundTime = 0, roundLimit = 0;
+  let combo = 0, lastCatchAt = -99, comboBest = 0;
+  const COMBO_WINDOW = 4.0;
+  let hintActive = false;
+  const HINT_DELAY = 8; // seconds
+  // demo field for the menu (ambient, non-interactive)
+  let demoMode = false, demoCells = [];
+
+  // cell spawn: scale-in over SPAWN_DUR (staggered per cell via c.born)
+  const SPAWN_DUR = 0.55;
+  const SPAWN_STAGGER = 0.025;
+  function spawnScale(c) {
+    if (!c.spawnT) return 1;
+    const k = (roundTime - c.born) / SPAWN_DUR;
+    if (k >= 1) { c.spawnT = false; return 1; }
+    if (k <= 0) return 0;
+    // ease-out-back: slight overshoot, lively "pop"
+    const s = 1.4, q = k - 1;
+    return 1 + (s + 1) * q * q * q + s * q * q;
+  }
+
+  // transition fade between levels
+  let fadeT = 0, fadeDur = 0.5, fadingOut = false, nextLevelCb = null;
+
+  // ---------- effects ----------
+  const particles = [];
+  const trailMax = 8;
+  let shakeT = 0, shakeMag = 0, shakeDur = 1;
+  let flashColor = null, flashT = 0, flashDur = 0.2;
+  let pulseT = 0;
+
+  function spawnBurst(x, y, color, count, speed) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s = (0.5 + Math.random() * 0.5) * speed;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s,
+        r: 1.5 + Math.random() * 2.5,
+        color,
+        life: 1,
+        decay: 1.8 + Math.random() * 1.2,
+      });
+    }
+  }
+
+  function triggerFlash(color, dur) { flashColor = color; flashT = dur; flashDur = dur; }
+  function triggerShake(mag, dur) { shakeMag = mag; shakeT = dur; shakeDur = dur || 0.3; }
+
+  // tap ripples (instant feedback at pointer position)
+  const ripples = [];
+  function spawnRipple(x, y, ok) {
+    ripples.push({
+      x, y,
+      maxR: cellR * 3.6,
+      life: 1,
+      ok,
+    });
+  }
+  function stepRipples(dt) {
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.life -= dt * 2.4;
+      if (r.life <= 0) { ripples.splice(i, 1); continue; }
+      r.r = r.maxR * (1 - r.life);
+    }
+  }
+  function drawRipples() {
+    if (!ripples.length) return;
+    for (const r of ripples) {
+      const a = Math.max(0, r.life);
+      // ease-out: ripple expands fast then slows
+      const ease = 1 - (1 - r.life) * (1 - r.life);
+      const ra = r.maxR * ease;
+      ctx.globalAlpha = a * 0.85;
+      ctx.lineWidth = 2 * a + 0.5;
+      ctx.strokeStyle = r.ok ? `rgba(200,235,255,${a})` : `rgba(255,120,90,${a})`;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, ra, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // cursor hover ring (desktop): subtle target indicator near pointer
+  let cursor = { x: -999, y: -999, active: false, nearCell: false };
+  function drawCursor() {
+    if (!cursor.active) return;
+    const a = cursor.nearCell ? 0.55 : 0.22;
+    ctx.globalAlpha = a;
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = cursor.nearCell ? 'rgba(210,235,255,0.9)' : 'rgba(150,180,230,0.6)';
+    ctx.beginPath();
+    ctx.arc(cursor.x, cursor.y, cursor.nearCell ? 15 : 20, 0, Math.PI * 2);
+    ctx.stroke();
+    if (cursor.nearCell) {
+      ctx.beginPath();
+      ctx.arc(cursor.x, cursor.y, 2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(210,235,255,0.8)';
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  // floating combo text
+  const floats = [];
+  function spawnFloat(x, y, text, color, size) {
+    floats.push({ x, y, text, color, size: size || 16, life: 1, vy: -42 });
+  }
+  function stepFloats(dt) {
+    for (let i = floats.length - 1; i >= 0; i--) {
+      const f = floats[i];
+      f.life -= dt * 1.15;
+      if (f.life <= 0) { floats.splice(i, 1); continue; }
+      f.y += f.vy * dt;
+      f.vy *= (1 - 1.5 * dt);
+    }
+  }
+  function drawFloats() {
+    if (!floats.length) return;
+    for (const f of floats) {
+      const a = Math.max(0, Math.min(1, f.life * 1.4));
+      // scale-in: pop from 0.6 → 1 over first 30%
+      const scaleIn = f.life > 0.7 ? 0.6 + (1 - f.life) * 3.3 : 1;
+      ctx.globalAlpha = a;
+      ctx.font = `bold ${f.size * scaleIn}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = f.color; ctx.shadowBlur = 10;
+      ctx.fillStyle = f.color;
+      ctx.fillText(f.text, f.x, f.y);
+      ctx.shadowBlur = 0;
+    }
+    ctx.globalAlpha = 1;
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  function stepParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt * p.decay;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= (1 - 2.5 * dt);
+      p.vy *= (1 - 2.5 * dt);
+    }
+    if (shakeT > 0) shakeT -= dt;
+    if (flashT > 0) flashT -= dt;
+    if (pulseT > 0) pulseT -= dt;
+    stepRipples(dt);
+    stepFloats(dt);
+  }
+
+  function drawParticles() {
+    if (!particles.length) return;
+    for (const p of particles) {
+      const a = Math.max(0, p.life);
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (0.5 + a * 0.5), 0, Math.PI * 2);
+      ctx.fillStyle = p.color;
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawTrails() {
+    // batch: one stroke per cell, uniform alpha (cheaper than per-segment)
+    for (const c of cells) {
+      if (c.dead || c.sleeping) continue;
+      const n = c.trail.length;
+      if (n < 2) continue;
+      ctx.globalAlpha = 0.10;
+      ctx.strokeStyle = 'rgba(120,160,220,1)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(c.trail[0].x, c.trail[0].y);
+      for (let i = 1; i < n; i++) ctx.lineTo(c.trail[i].x, c.trail[i].y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawZzz(c) {
+    const t = performance.now() * 0.001;
+    const baseA = 0.25 + 0.15 * Math.sin(t * 2 + c.phase);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < 3; i++) {
+      const offX = (i - 1) * 7;
+      const offY = -18 - i * 8 + Math.sin(t * 1.5 + i) * 2;
+      const s = 1 - i * 0.2;
+      const fontSize = Math.max(8, 11 * s);
+      ctx.font = `${fontSize}px monospace`;
+      ctx.fillStyle = `rgba(180,200,255,${baseA})`;
+      ctx.fillText('z', c.x + offX, c.y + offY);
+    }
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  // ---------- cell factory ----------
+  function makeCell(x, y, sleeping, ratio) {
+    return {
+      x, y,
+      sleeping,
+      phase: Math.random() * Math.PI * 2,
+      phase2: Math.random() * Math.PI * 2,
+      amp: sleeping
+        ? Math.max(2, driftSpeed() * ratio * (0.7 + Math.random() * 0.6))
+        : (0.6 + Math.random() * 0.4) * driftSpeed(),
+      dead: false,
+      trail: [],
+      trailTick: 0,
+      wobble: Math.random() * Math.PI * 2,
+      hintPulse: 0,
+    };
+  }
 
   function rnd(a, b) { return a + Math.random() * (b - a); }
 
@@ -159,29 +529,75 @@
 
   function setupLevel() {
     cells = [];
+    particles.length = 0;
+    floats.length = 0;
+    hintActive = false;
+    demoMode = false;
     const n = cellCount(), ns = sleeperCount();
     toCatch = ns; caught = 0;
     roundTime = 0; roundLimit = roundLimitSec();
+    combo = 0; lastCatchAt = -99; comboBest = 0;
+    updateComboHud();
     const margin = 40;
-    let attempts = 0;
-    while (cells.length < n && attempts < 1000) {
-      attempts++;
-      const c = {
-        x: rnd(margin, W - margin), y: rnd(margin + 40, H - margin),
-        sleeping: false,
-        phase: rnd(0, Math.PI * 2),
-        phase2: rnd(0, Math.PI * 2),
-        amp: rnd(0.6, 1) * driftSpeed(),
-      };
-      if (cells.every(q => Math.hypot(q.x - c.x, q.y - c.y) > 34)) cells.push(c);
-    }
-    // выбрать спящих
-    const idx = [...cells.keys()].sort(() => Math.random() - 0.5).slice(0, ns);
+    const hudH = 64; // keep cells clear of the HUD strip on small screens
     const ratio = sleeperAmpRatio();
-    for (const i of idx) cells[i].sleeping = true;
+    let attempts = 0;
+    while (cells.length < n && attempts < 2000) {
+      attempts++;
+      const x = rnd(margin, W - margin);
+      const y = rnd(margin + hudH, H - margin);
+      if (cells.every(q => Math.hypot(q.x - x, q.y - y) > cellR * 3.4)) {
+        cells.push(makeCell(x, y, false, ratio));
+      }
+    }
+    const idx = [...cells.keys()].sort(() => Math.random() - 0.5).slice(0, ns);
+    for (const i of idx) {
+      cells[i].sleeping = true;
+      cells[i].amp = Math.max(2, driftSpeed() * ratio * (0.7 + Math.random() * 0.6));
+    }
+    // staggered spawn-in
+    cells.forEach((c, i) => { c.spawnT = true; c.born = i * SPAWN_STAGGER; });
     state = 'play';
+    paused = false;
     startNoise();
+    pulseT = 0.6;
+    triggerFlash('rgba(120,200,255,0.08)', 0.4);
     updateHud();
+  }
+
+  // ---------- demo field (menu background: drifting cells, no interactivity) ----------
+  function setupDemo() {
+    demoCells = [];
+    demoMode = true;
+    const n = Math.min(20, cellCount());
+    const ratio = 0.3;
+    const margin = 30;
+    let attempts = 0;
+    while (demoCells.length < n && attempts < 2000) {
+      attempts++;
+      const x = rnd(margin, W - margin);
+      const y = rnd(margin + 64, H - margin);
+      if (demoCells.every(q => Math.hypot(q.x - x, q.y - y) > cellR * 3.4)) {
+        demoCells.push(makeCell(x, y, false, ratio));
+      }
+    }
+    demoCells.forEach((c, i) => { c.spawnT = true; c.born = i * SPAWN_STAGGER; });
+  }
+  function stepDemo(dt) {
+    if (!demoMode) return;
+    for (const c of demoCells) {
+      c.phase += dt * 0.9;
+      c.phase2 += dt * 0.7;
+      c.x += Math.cos(c.phase) * c.amp * dt * 0.6;
+      c.y += Math.sin(c.phase2) * c.amp * dt * 0.5;
+      if (c.x < 10) c.x = W - 10; if (c.x > W - 10) c.x = 10;
+      if (c.y < 74) c.y = H - 10; if (c.y > H - 10) c.y = 74;
+    }
+  }
+  function showMenuBest() {
+    const badge = document.getElementById('menu-badge');
+    document.getElementById('menu-best').textContent = best;
+    badge.classList.toggle('hidden', best <= 0);
   }
 
   function updateHud() {
@@ -189,45 +605,181 @@
     hud.score.textContent = score;
     hud.caught.textContent = caught + '/' + toCatch;
     hud.timer.textContent = Math.max(0, Math.ceil(roundLimit - roundTime));
+    bestN.textContent = best;
+    btnPause.textContent = paused ? '▶' : '⏸';
+    btnPause.style.display = (state === 'play') ? '' : 'none';
+    // time pressure bar: width = fraction of round time remaining
+    if (state === 'play' && roundLimit > 0) {
+      const frac = Math.max(0, Math.min(1, (roundLimit - roundTime) / roundLimit));
+      timebar.style.width = (frac * 100) + '%';
+      timebar.style.display = '';
+      timebar.classList.toggle('low', frac < 0.28);
+      timebar.classList.toggle('crit', frac < 0.15);
+    } else {
+      timebar.style.display = 'none';
+    }
+    // combo decays in the HUD when the window lapses
+    if (combo > 0 && roundTime - lastCatchAt > COMBO_WINDOW) {
+      combo = 0;
+      updateComboHud();
+    }
+  }
+  function updateComboHud() {
+    if (combo >= 2) {
+      comboEl.classList.add('active');
+      comboN.textContent = combo;
+      // high combo (×4+): glow the HUD badge — "on fire" state
+      comboEl.classList.toggle('combo-hot', combo >= 4);
+    } else {
+      comboEl.classList.remove('active');
+      comboEl.classList.remove('combo-hot');
+    }
+  }
+  function flashEl(el) {
+    if (!el) return;
+    el.classList.remove('flash');
+    void el.offsetWidth; // reflow → restart the CSS animation
+    el.classList.add('flash');
+  }
+  function saveBest() {
+    if (score > best) {
+      best = score;
+      localStorage.setItem('sleeper-best', String(best));
+      bestN.textContent = best;
+    }
   }
 
   // ---------- step ----------
   function step(dt) {
-    if (state !== 'play') return;
+    if (paused) return;
+    stepAmbient(dt);
+    if (state !== 'play') {
+      if (demoMode) { roundTime += dt; stepDemo(dt); }
+      stepParticles(dt);
+      return;
+    }
     roundTime += dt;
     if (roundTime >= roundLimit) { loseRound('таймер'); return; }
+
+    // Hint system: activate after delay
+    const hintDelay = level >= 10 ? 5 : 8;
+    if (!hintActive && roundTime >= hintDelay) {
+      hintActive = true;
+      sfx.hint();
+      // Visual pulse for all sleeping cells
+      for (const c of cells) {
+        if (c.sleeping && !c.dead) {
+          c.hintPulse = 1; // trigger pulse animation
+        }
+      }
+    }
+
     for (const c of cells) {
-      if (c.sleeping) continue;
+      if (c.dead) continue;
+      if (c.sleeping) {
+        c.wobble += dt * 0.8;
+        const wAmp = 1.5;
+        c.x += Math.cos(c.wobble) * wAmp * dt;
+        c.y += Math.sin(c.wobble * 0.7) * wAmp * dt;
+        continue;
+      }
       c.phase += dt * 0.9;
       c.phase2 += dt * 0.7;
       c.x += Math.cos(c.phase) * c.amp * dt;
       c.y += Math.sin(c.phase2) * c.amp * dt * 0.8;
-      // wrap
       if (c.x < 10) c.x = W - 10; if (c.x > W - 10) c.x = 10;
-      if (c.y < 50) c.y = H - 10; if (c.y > H - 10) c.y = 50;
+      if (c.y < 74) c.y = H - 10; if (c.y > H - 10) c.y = 74;
+      c.trailTick++;
+      if (c.trailTick % 3 === 0) {
+        c.trail.push({ x: c.x, y: c.y });
+        if (c.trail.length > trailMax) c.trail.shift();
+      }
     }
+    stepParticles(dt);
+    stepFade(dt);
+    updateHud();
   }
 
   function winRound() {
     state = 'win';
+    paused = false;
     stopNoise();
     const speedBonus = Math.max(0, Math.floor((roundLimit - roundTime) * 10));
-    const zeroErr = 1; // нет ошибок (ошибка = сразу провал)
-    const bonus = 50 * level + speedBonus;
+    // combo bonus: rewards catching all sleepers inside the combo window
+    const comboBonus = comboBest >= 2 ? 20 * level * (comboBest - 1) : 0;
+    const bonus = 50 * level + speedBonus + comboBonus;
     score += bonus;
+    saveBest();
     sfx.round();
+    for (const c of cells) {
+      if (!c.dead) spawnBurst(c.x, c.y, '#8ff0c8', 12, 120);
+    }
+    triggerFlash('rgba(143,240,200,0.12)', 0.5);
+    triggerShake(3, 0.3);
+    haptic([35, 60, 35, 60, 80]);
     updateHud();
-    showOverlay('Все спящие пойманы!', 'Бонус за скорость: ' + speedBonus, 'Счёт: ' + score, 'Дальше (ур. ' + (level+1) + ')', () => { level++; setupLevel(); });
+    const sub = 'Бонус: ' + speedBonus + (comboBest >= 2 ? '  ·  комбо ×' + comboBest + '  +' + comboBonus : '');
+    showOverlay('Все спящие пойманы!', sub, 'Счёт: ' + score, 'Дальше (ур. ' + (level + 1) + ')', () => {
+      level++;
+      startFadeToLevel();
+    });
+  }
+
+  function startFadeToLevel() {
+    fadingOut = true;
+    fadeT = 1;
+    nextLevelCb = () => {
+      setupLevel();
+      fadingOut = false;
+      fadeT = 1;
+    };
+  }
+
+  function stepFade(dt) {
+    if (!fadingOut && fadeT <= 0) return;
+    if (fadingOut) {
+      fadeT -= dt / fadeDur;
+      if (fadeT <= 0) {
+        fadeT = 0;
+        if (nextLevelCb) {
+          nextLevelCb();
+          nextLevelCb = null;
+        }
+      }
+    } else {
+      fadeT -= dt / fadeDur;
+      if (fadeT <= 0) fadeT = 0;
+    }
   }
 
   function loseRound(why) {
     state = 'lose';
+    paused = false;
     stopNoise();
+    saveBest();
     sfx.wake();
-    showOverlay('Раунд сгорел', why, 'Счёт: ' + score, 'Ещё раз (ур. ' + level + ')', () => setupLevel());
+    for (const c of cells) {
+      if (c.sleeping && !c.dead) {
+        spawnBurst(c.x, c.y, '#ff9d7e', 15, 150);
+        c.dead = true;
+      }
+    }
+    triggerFlash('rgba(255,100,80,0.15)', 0.4);
+    triggerShake(5, 0.4);
+    haptic([90, 50, 130]);
+    showOverlay('Раунд сгорел', why + (comboBest >= 2 ? '  ·  комбо ×' + comboBest : ''), 'Счёт: ' + score + '  ·  🏆 ' + best, 'Ещё раз (ур. ' + level + ')', () => setupLevel());
+    // "В меню" as a secondary escape after a loss
+    const back = document.createElement('button');
+    back.textContent = 'В меню';
+    back.style.cssText = 'margin-top:10px;background:transparent;color:#8a94b0;border:1px solid rgba(120,140,200,0.35);border-radius:10px;font-size:14px;padding:8px 22px;cursor:pointer;';
+    back.onclick = () => { back.remove(); showMenuOverlay(); };
+    ovBtn.after(back);
   }
 
   function showOverlay(title, sub, big, btn, cb) {
+    paused = false;
+    btnPause.textContent = '⏸';
+    btnPause.style.display = 'none';
     ovBig.textContent = big || '';
     ovSub.textContent = sub || '';
     overlay.querySelector('h1').textContent = title;
@@ -236,51 +788,271 @@
     overlay.classList.remove('hidden');
   }
 
-  // ---------- input ----------
-  function tap(x, y) {
+  // back to menu (game over / voluntary): live demo field behind the overlay
+  function showMenuOverlay() {
+    state = 'menu';
+    paused = false;
+    stopNoise();
+    setupDemo();
+    showMenuBest();
+    showOverlay('Спящие клетки',
+      'Все клетки дрейфуют — пара из них спит. Найди и тапни только спящих.\nТап по «живой» = раунд сгорел.',
+      score > 0 ? 'Счёт: ' + score + '  ·  🏆 ' + best : '',
+      'Играть', () => { level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); });
+  }
+
+  // ---------- pause ----------
+  function togglePause() {
     if (state !== 'play') return;
-    let best = null, bd = 26;
+    paused = !paused;
+    if (paused) {
+      stopNoise();
+      beep(220, 0.12, 'triangle', 0.07, 160);
+      showOverlay('Пауза', 'Таймер остановлен. Продолжай, когда будешь готов.', '', 'Продолжить', () => {
+        last = performance.now(); // reset dt baseline to avoid a time jump on resume
+        paused = false;
+        startNoise();
+        beep(330, 0.1, 'triangle', 0.07, 440);
+      });
+    }
+    updateHud();
+  }
+  btnPause.addEventListener('click', e => { e.stopPropagation(); togglePause(); });
+  canvas.addEventListener('pointercancel', () => { if (state === 'play' && !paused) togglePause(); });
+
+  // ---------- input ----------
+  // adaptive hit radius: bigger on touch / small screens (fat fingers, small cells)
+  function tapRadius() {
+    const mq = (typeof matchMedia !== 'undefined') ? matchMedia('(pointer: coarse)') : null;
+    if (mq && mq.matches) return Math.max(32, Math.min(40, W * 0.045));
+    return Math.max(26, Math.min(34, W * 0.028));
+  }
+  function tap(x, y) {
+    if (state !== 'play' || paused) return;
+    let best = null, bd = tapRadius();
     for (const c of cells) {
       if (c.dead) continue;
       const d = Math.hypot(c.x - x, c.y - y);
       if (d < bd) { bd = d; best = c; }
     }
-    if (!best) return;
+    if (!best) {
+      // no cell under pointer: light ripple so the tap is never "silent"
+      spawnRipple(x, y, true);
+      return;
+    }
     if (best.sleeping) {
       best.dead = true;
       caught++;
+      // combo: consecutive catches within the window
+      if (roundTime - lastCatchAt <= COMBO_WINDOW) combo++;
+      else combo = 1;
+      lastCatchAt = roundTime;
+      if (combo > comboBest) comboBest = combo;
+      const bonus = 25 * level * (combo - 1);
+      score += bonus;
+      flashEl(hud.score);
       sfx.catch();
+      haptic(combo >= 2 ? [45] : 28);
+      if (combo >= 2) beep(800 + combo * 180, 0.08, 'sine', 0.1, 1100 + combo * 180);
+      spawnRipple(x, y, true);
+      spawnBurst(best.x, best.y, combo >= 2 ? '#ffd27e' : '#cfe4ff', 18, 180);
+      if (combo >= 2) {
+        spawnFloat(best.x, best.y - 26, '×' + combo + '  +' + bonus, '#ffd27e', 15 + Math.min(8, combo * 2));
+        triggerShake(2 + Math.min(3, combo), 0.15);
+      } else {
+        triggerShake(2, 0.15);
+      }
+      triggerFlash('rgba(200,230,255,0.1)', 0.25);
+      updateComboHud();
       updateHud();
       if (caught >= toCatch) winRound();
     } else {
       sfx.err();
+      haptic([60, 45, 90]);
+      spawnRipple(x, y, false);
+      spawnBurst(best.x, best.y, '#ff6050', 10, 100);
+      triggerFlash('rgba(255,80,60,0.12)', 0.3);
+      triggerShake(4, 0.25);
       loseRound('тап по «живой» клетке');
     }
   }
   canvas.addEventListener('pointerdown', e => {
     const r = canvas.getBoundingClientRect();
-    tap(e.clientX - r.left, e.clientY - r.top);
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (!demoMode) tap(x, y);
   });
+  canvas.addEventListener('pointermove', e => {
+    if (e.pointerType === 'mouse') {
+      const r = canvas.getBoundingClientRect();
+      cursor.x = e.clientX - r.left;
+      cursor.y = e.clientY - r.top;
+      cursor.active = true;
+      const tr = tapRadius();
+      let near = false;
+      for (const c of cells) {
+        if (c.dead) continue;
+        if (Math.hypot(c.x - cursor.x, c.y - cursor.y) < tr) { near = true; break; }
+      }
+      cursor.nearCell = near;
+    } else {
+      cursor.active = false;
+    }
+  });
+  canvas.addEventListener('pointerleave', () => { cursor.active = false; });
 
   // ---------- render ----------
   function draw() {
-    ctx.clearRect(0, 0, W, H);
-    ctx.strokeStyle = 'rgba(60,80,130,0.07)';
+    ctx.save();
+    if (shakeT > 0) {
+      // smoothstep decay: fast start, gentle end — no abrupt stop
+      const p = shakeT / shakeDur;
+      const ease = p * p * (3 - 2 * p); // smoothstep
+      const s = shakeMag * ease;
+      ctx.translate(
+        (Math.random() - 0.5) * s * 2,
+        (Math.random() - 0.5) * s * 2
+      );
+    }
+
+    ctx.clearRect(-10, -10, W + 20, H + 20);
+
+    // grid: one clean static pass (single alpha — per-line alpha variation
+    // is ignored by the canvas within one stroke, so it only added noise)
+    ctx.strokeStyle = 'rgba(70,95,150,0.05)';
     ctx.lineWidth = 1;
-    for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-    for (const c of cells) {
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    for (let x = 24; x < W; x += 56) {
+      ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H);
+    }
+    for (let y = 24; y < H; y += 56) {
+      ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5);
+    }
+    ctx.stroke();
+
+    // ambient background motes (deep layer)
+    drawAmbient();
+
+    // trails
+    drawTrails();
+
+    // cells
+    const t = performance.now() * 0.001;
+    const field = demoMode ? demoCells : cells;
+    for (const c of field) {
       if (c.dead) continue;
+      const sc = spawnScale(c);
+      if (sc <= 0.01) continue;
+      const pulse = c.sleeping ? 0.9 + 0.1 * Math.sin(t * 1.5 + c.phase) : 1;
+      const r = cellR * pulse * sc;
+
+      // Hint pulse effect: stronger pulse when hint is active
+      if (c.sleeping && c.hintPulse > 0) {
+        // Decay the hint pulse
+        c.hintPulse = Math.max(0, c.hintPulse - 0.02);
+        const hintBoost = 1 + 0.3 * Math.sin(t * 8) * c.hintPulse;
+        const hintR = r * hintBoost;
+
+        // Draw enhanced halo for hint
+        const haloR = hintR + 12 + Math.sin(t * 6) * 4;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, haloR, 0, Math.PI * 2);
+        const hg = ctx.createRadialGradient(c.x, c.y, hintR, c.x, c.y, haloR);
+        hg.addColorStop(0, `rgba(255,210,126,${0.3 + c.hintPulse * 0.2})`);
+        hg.addColorStop(1, 'rgba(255,210,126,0)');
+        ctx.fillStyle = hg;
+        ctx.fill();
+
+        // Draw enhanced cell
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, hintR, 0, Math.PI * 2);
+        const hgrd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, hintR);
+        hgrd.addColorStop(0, '#fff8e0');
+        hgrd.addColorStop(1, '#ffd27e');
+        ctx.fillStyle = hgrd;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,210,126,0.8)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        if (c.hintPulse > 0.5) drawZzz(c);
+        continue;
+      }
+
+      // glow for sleepers — slow breathing halo
+      if (c.sleeping) {
+        const breathe = 0.5 + 0.5 * Math.sin(t * 1.2 + c.phase);
+        const haloR = r + 8 + breathe * 5;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, haloR, 0, Math.PI * 2);
+        const gg = ctx.createRadialGradient(c.x, c.y, r, c.x, c.y, haloR);
+        gg.addColorStop(0, `rgba(190,205,255,${0.14 + breathe * 0.08})`);
+        gg.addColorStop(1, 'rgba(190,205,255,0)');
+        ctx.fillStyle = gg;
+        ctx.fill();
+      }
+
       ctx.beginPath();
-      ctx.arc(c.x, c.y, 10, 0, Math.PI * 2);
-      const grd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, 10);
-      grd.addColorStop(0, '#cfe4ff'); grd.addColorStop(1, '#4a70b8');
+      ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+      const grd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, r);
+      if (c.sleeping) {
+        grd.addColorStop(0, '#e8ecff');
+        grd.addColorStop(1, '#5a70b8');
+      } else {
+        grd.addColorStop(0, '#cfe4ff');
+        grd.addColorStop(1, '#4a70b8');
+      }
       ctx.fillStyle = grd;
       ctx.fill();
-      ctx.strokeStyle = 'rgba(160,190,240,0.5)';
+      ctx.strokeStyle = c.sleeping ? 'rgba(200,210,255,0.6)' : 'rgba(160,190,240,0.5)';
       ctx.lineWidth = 1;
       ctx.stroke();
+
+      if (c.sleeping) drawZzz(c);
     }
+
+    // particles
+    drawParticles();
+
+    // tap ripples (feedback at pointer)
+    drawRipples();
+
+    // floating combo text
+    drawFloats();
+
+    // flash
+    if (flashT > 0 && flashColor) {
+      ctx.globalAlpha = (flashT / flashDur);
+      ctx.fillStyle = flashColor;
+      ctx.fillRect(-10, -10, W + 20, H + 20);
+      ctx.globalAlpha = 1;
+    }
+
+    // level start pulse
+    if (pulseT > 0) {
+      const a = pulseT / 0.6;
+      ctx.globalAlpha = a * 0.06;
+      ctx.fillStyle = '#7ec8ff';
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = 1;
+    }
+
+    // vignette (topmost, static dark edges)
+    drawVignette();
+
+    // transition fade (level changes)
+    if (fadeT > 0) {
+      const a = Math.min(1, fadeT * 1.5);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#0a0e1a';
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = 1;
+    }
+
+    // cursor ring (very topmost, desktop only)
+    drawCursor();
+
+    ctx.restore();
   }
 
   // ---------- loop ----------
@@ -294,7 +1066,14 @@
   }
   requestAnimationFrame(loop);
 
+  // ---------- init ----------
+  setupDemo();
+  showMenuBest();
+
   ovBtn.onclick = () => { audio(); level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); };
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && state === 'play' && !paused) togglePause();
+  });
 })();
 </script>
 </body>
