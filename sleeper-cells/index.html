@@ -34,9 +34,15 @@
   #caught .val { color: #ffd27e; }
   #timer { color: #ff9d7e; }
   #combo { color: #ffd27e; display: none; }
-  #combo.active { display: inline; animation: comboPulse 0.3s ease; }
+  #combo.active { display: inline-flex !important; align-items: center; animation: comboPulse 0.3s ease; }
   @keyframes comboPulse { 0% { transform: scale(1.3); } 100% { transform: scale(1); } }
   #best { color: #8a94b0; font-size: 13px; }
+  #lives { color: #ff9d7e; font-size: 14px; letter-spacing: 2px; }
+  #lives .lost { opacity: 0.25; }
+  #lives.low { animation: lifePulse 1s ease-in-out infinite; }
+  @keyframes lifePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+  .hud-item.life-flash { animation: lifeFlash 0.4s ease-out; }
+  @keyframes lifeFlash { 0% { transform: scale(1.25); box-shadow: 0 0 12px rgba(255,120,90,0.6); } 100% { transform: scale(1); } }
   #hud { pointer-events: none; }
   #hud .hud-item { pointer-events: auto; }
   #btn-pause { cursor: pointer; color: #9fb4e0; }
@@ -88,6 +94,7 @@
     font-variant-numeric: tabular-nums;
   }
   #menu-badge.hidden { display: none; }
+  .ver { margin-top: 10px; font-size: 11px; color: #5a6a8a; letter-spacing: 0.5px; }
   .hud-item.flash { animation: hudFlash 0.35s ease-out; }
   @keyframes hudFlash { 0% { transform: scale(1.18); } 100% { transform: scale(1); } }
 </style>
@@ -100,6 +107,7 @@
     <div class="hud-item">поймано <span id="caught" class="val">0/0</span></div>
     <div class="hud-item">⏱ <span id="timer" class="val">0</span></div>
     <div class="hud-item" id="combo">×<span id="combo-n" class="val">0</span></div>
+    <div class="hud-item" id="lives">●●</div>
     <div class="hud-item" id="best">🏆 <span id="best-n" class="val">0</span></div>
     <div class="hud-item hud-btn" id="btn-pause" role="button" tabindex="0">⏸</div>
   </div>
@@ -108,11 +116,12 @@
   <div id="overlay">
     <h1>Спящие клетки</h1>
     <p>Все клетки на поле дрейфуют. <b>Пара из них спит</b> — почти не двигается. На фоне общего движения их почти не видно. Найди и тапни <b>только спящих</b>.</p>
-    <p>Тап по «живой» клетке = раунд сгорел. Чем быстрее — тем выше счёт.</p>
+    <p>Тап по «живой» клетке сжигает жизнь (2 жизни). Потерял обе — раунд сгорел. Чем быстрее — тем выше счёт.</p>
     <div class="big" id="ov-big"></div>
     <p id="ov-sub"></p>
     <button id="ov-btn">Играть</button>
     <div id="menu-badge" class="hidden">🏆 рекорд: <span id="menu-best">0</span></div>
+    <div class="ver">v1.0</div>
   </div>
 </div>
 <script src="../games-nav.js"></script>
@@ -131,6 +140,7 @@
   const comboEl = document.getElementById('combo');
   const comboN = document.getElementById('combo-n');
   const bestN = document.getElementById('best-n');
+  const livesEl = document.getElementById('lives');
   const btnPause = document.getElementById('btn-pause');
   const timebar = document.getElementById('timebar');
 
@@ -146,6 +156,12 @@
 
   // precomputed vignette (dark edges) — drawn every frame, cheap
   let vignette = null;
+  // danger vignette (red edges, time pressure + low lives) — declared here
+  // (before resize()) because initDangerVignette runs from resize(); TDZ-safe.
+  let dangerVign = null;
+  // combo fire vignette (golden edges, combo ×4+) — declared here (before
+  // resize()) because initComboVignette runs from resize(); TDZ-safe.
+  let comboVign = null;
   function initVignette() {
     const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42, W / 2, H / 2, Math.max(W, H) * 0.72);
     g.addColorStop(0, 'rgba(5,8,16,0)');
@@ -205,6 +221,8 @@
     cellR = cellBaseR();
     initAmbient();
     initVignette();
+    initDangerVignette();
+    initComboVignette();
   }
   window.addEventListener('resize', resize);
   resize();
@@ -250,21 +268,26 @@
   }
   function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } stopDrone(); }
 
-  // ambient drone: two detuned sine oscillators + slow LFO on gain — deep atmosphere
+  // level-adaptive drone: base pitch + detune + gain all scale with level
+  // L1 = 55 Hz (A1, calm), L20+ = ~70 Hz + louder — rising tension
+  function droneBase() { return Math.min(70, 55 + level * 0.75); }
+  function droneDetune() { return Math.min(4, 0.5 + level * 0.18); } // beating rate grows
+  function droneGain() { return Math.min(0.042, 0.028 + level * 0.0007); }
   function startDrone() {
     try {
       stopDrone();
       const ac = audio();
       if (!ac) return;
+      const f = droneBase(), d = droneDetune();
       const o1 = ac.createOscillator(), o2 = ac.createOscillator();
       o1.type = 'sine'; o2.type = 'sine';
-      o1.frequency.value = 55;   // A1 — deep root
-      o2.frequency.value = 55.5; // slight detune → beating
+      o1.frequency.value = f;
+      o2.frequency.value = f + d; // detune → beating
       const lfo = ac.createOscillator();
       lfo.type = 'sine'; lfo.frequency.value = 0.08; // ~12.5s cycle — slow breath
-      const lfoGain = ac.createGain(); lfoGain.gain.value = 0.012;
+      const lfoGain = ac.createGain(); lfoGain.gain.value = droneGain() * 0.45;
       lfo.connect(lfoGain);
-      const g = ac.createGain(); g.gain.value = 0.028;
+      const g = ac.createGain(); g.gain.value = droneGain();
       lfoGain.connect(g.gain);
       o1.connect(g); o2.connect(g);
       g.connect(ac.destination);
@@ -280,12 +303,59 @@
     } catch (e) {}
     droneNodes = null;
   }
+  // whoosh: a short filtered-noise sweep (gain ramps up then down).
+  // Used for the win-fanfare tail and the level-transition fade.
+  // Creates a 0.4s noise buffer, runs it through a bandpass filter whose
+  // frequency sweeps 200 → 2000 Hz over the duration, with a gain envelope
+  // (0 → peak → 0). One-shot: the buffer source stops itself.
+  function whoosh(dur, peakGain) {
+    try {
+      const ac = audio();
+      if (!ac) return;
+      const bufSize = Math.floor(ac.sampleRate * dur);
+      const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(200, ac.currentTime);
+      bp.frequency.exponentialRampToValueAtTime(2000, ac.currentTime + dur);
+      bp.Q.value = 1.2;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0, ac.currentTime);
+      g.gain.linearRampToValueAtTime(peakGain, ac.currentTime + dur * 0.3);
+      g.gain.linearRampToValueAtTime(0, ac.currentTime + dur);
+      src.connect(bp); bp.connect(g); g.connect(ac.destination);
+      src.start();
+      src.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+
   const sfx = {
     catch: () => beep(800, 0.1, 'sine', 0.15, 1200),
     err: () => beep(150, 0.15, 'sawtooth', 0.15),
-    round: () => { [400,500,650,800].forEach((f,i) => setTimeout(() => beep(f, 0.09, 'sine', 0.13), i*60)); },
+    // Win fanfare: arpeggio (5 notes, ascending) + a soft "whoosh" tail
+    // (noise-sweep) that closes the celebration. Replaces the old 4-note
+    // round sting — brighter, more "triumphant", and the whoosh ties the
+    // win to the fade transition into the next level.
+    round: () => {
+      [523, 659, 784, 1047, 1319].forEach((f, i) => setTimeout(() => beep(f, 0.12, 'triangle', 0.13), i * 70));
+      whoosh(0.5, 0.04);
+    },
+    // Fade/level-transition whoosh: a short filtered noise sweep (low → high
+    // gain, 0.35s). Played on level change so the fade has an audio anchor.
+    fade: () => whoosh(0.35, 0.03),
     wake: () => beep(300, 0.12, 'triangle', 0.08, 200),
     hint: () => { beep(1200, 0.15, 'sine', 0.08, 1800); },
+    // combo fire: ×4+ — a quick ascending firework (3 notes, bright, short)
+    fire: () => { [1400, 1800, 2200].forEach((f,i) => setTimeout(() => beep(f, 0.07, 'triangle', 0.10), i*45)); },
+    // tick-tock: last-5-seconds tension. Sharp short "tick" (1600 Hz square, 40 ms)
+    // at integer second boundaries. Throttled by lastTickSec in updateHud() so it
+    // fires exactly once per whole second (not every frame). The final second
+    // (≤1s) is slightly louder + higher — "the last beat before the round burns".
+    tick: (final) => beep(final ? 2000 : 1600, 0.04, 'square', final ? 0.09 : 0.05),
   };
 
   // ---------- haptics (mobile) ----------
@@ -295,6 +365,7 @@
 
   // ---------- state ----------
   let level = 1, score = 0;
+  let lastTickSec = -1; // whole-second tick-tock throttle (sound)
   let best = +(localStorage.getItem('sleeper-best') || 0);
   let cells = [];
   let toCatch = 0, caught = 0;
@@ -305,8 +376,86 @@
   const COMBO_WINDOW = 4.0;
   let hintActive = false;
   const HINT_DELAY = 8; // seconds
+
+  // lives: mis-taps cost a life, not the whole round. 2 lives on early levels,
+  // 1 life (instant-death) from level 12+ — difficulty ramp stays sharp.
+  let lives = 2;
+  const MAX_LIVES = 2;
+  let slowmoT = 0; // seconds of slow-motion remaining (feedback window on mis-tap)
+  const SLOWMO_DUR = 0.55;
+
+  // lives for the current level: 2 on L1-11, 1 on L12+ (hard mode)
+  function levelLives() { return level >= 12 ? 1 : 2; }
+  function updateLivesHud() {
+    let s = '';
+    for (let i = 0; i < MAX_LIVES; i++) s += i < lives ? '●' : '○';
+    livesEl.textContent = s;
+    livesEl.classList.toggle('low', lives === 1);
+  }
+  function flashLives() {
+    livesEl.classList.remove('life-flash');
+    void livesEl.offsetWidth;
+    livesEl.classList.add('life-flash');
+  }
+  function loseLife() {
+    lives--;
+    flashLives();
+    updateLivesHud();
+    if (lives <= 0) return true; // round over
+    // brief slow-mo: the player gets a 0.55s window to see what they hit
+    slowmoT = SLOWMO_DUR;
+    return false;
+  }
   // demo field for the menu (ambient, non-interactive)
   let demoMode = false, demoCells = [];
+
+  // round-end celebration: a "win" used to blast every surviving cell into
+  // particles at once, leaving an empty field behind the overlay. Now surviving
+  // cells BLOOM out (shrink to nothing over ~0.55s, staggered) with an expanding
+  // ring, so the win reads as "the field is celebrating" — and the win overlay
+  // fades in on top of the celebration (winShown is set AFTER the bloom starts,
+  // so the field stays alive behind the first overlay frames).
+  const BLOOM_DUR = 0.55;
+  let winShown = false;
+  // A cell blooms when c.bloomOn is set; c.bloomT counts up from 0 over
+  // BLOOM_DUR. c.bloomDelay is the stagger offset (cell starts blooming that
+  // many seconds after the round ends). bloomOn is a dedicated flag because
+  // bloomT===0 (first cell) is falsy and must NOT be treated as "not started".
+  function stepBloom(dt) {
+    for (const c of cells) {
+      if (c.dead || !c.bloomOn) continue;
+      if (c.bloomDelay > 0) { c.bloomDelay -= dt; continue; } // stagger: not started yet
+      c.bloomT += dt;
+      if (c.bloomT >= BLOOM_DUR) c.dead = true; // fully bloomed out → gone
+    }
+  }
+  function drawBloom() {
+    for (const c of cells) {
+      if (c.dead || !c.bloomOn || c.bloomDelay > 0) continue; // not started yet
+      const k = Math.min(1, c.bloomT / BLOOM_DUR);
+      // ease-out PROGRESS s: 0 at start → 1 at end. r = cellR*(1-s) shrinks
+      // full→0 (a "shrink out"), fast at first then settling — the mirror of
+      // the spawn-in pop. (NOT s=1-(1-(1-k))², which is inverted: that starts
+      // at r=0 and grows — the opposite of a celebration release.)
+      const s = 1 - (1 - k) * (1 - k);
+      const r = cellR * (1 - s);
+      if (r > 0.5) {
+        ctx.globalAlpha = 1 - k;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = '#8ff0c8';
+        ctx.fill();
+      }
+      // expanding "release" ring as the cell lets go
+      ctx.globalAlpha = (1 - k) * 0.5;
+      ctx.lineWidth = 2 * (1 - k) + 0.5;
+      ctx.strokeStyle = 'rgba(143,240,200,0.85)';
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, cellR + s * cellR * 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
 
   // cell spawn: scale-in over SPAWN_DUR (staggered per cell via c.born)
   const SPAWN_DUR = 0.55;
@@ -325,7 +474,22 @@
   let fadeT = 0, fadeDur = 0.5, fadingOut = false, nextLevelCb = null;
 
   // ---------- effects ----------
-  const particles = [];
+  // Particle pool (ring buffer): fixed-capacity, no array grow/shrink, no GC
+  // pressure on long sessions. `particles` is a plain object (head + count)
+  // and is never replaced, so `for (const p of particles)` / `particles.length`
+  // keep working (Symbol.iterator + length getter). Dead particles are
+  // recycled in place; overflow past capacity is dropped (a burst's worth).
+  const PMAX = 320;
+  const _pt = new Array(PMAX);
+  for (let _i = 0; _i < PMAX; _i++) _pt[_i] = { x: 0, y: 0, vx: 0, vy: 0, r: 0, color: '', life: 0, decay: 0 };
+  const particles = {
+    length: 0,
+    _head: 0,
+    [Symbol.iterator]: function* () {
+      const n = this.length, h = this._head;
+      for (let i = 0; i < n; i++) yield _pt[(h + i) % PMAX];
+    },
+  };
   const trailMax = 8;
   let shakeT = 0, shakeMag = 0, shakeDur = 1;
   let flashColor = null, flashT = 0, flashDur = 0.2;
@@ -333,17 +497,18 @@
 
   function spawnBurst(x, y, color, count, speed) {
     for (let i = 0; i < count; i++) {
+      if (particles.length >= PMAX) return; // pool full: drop the rest of the burst
       const a = Math.random() * Math.PI * 2;
       const s = (0.5 + Math.random() * 0.5) * speed;
-      particles.push({
-        x, y,
-        vx: Math.cos(a) * s,
-        vy: Math.sin(a) * s,
-        r: 1.5 + Math.random() * 2.5,
-        color,
-        life: 1,
-        decay: 1.8 + Math.random() * 1.2,
-      });
+      const p = _pt[(particles._head + particles.length) % PMAX];
+      p.x = x; p.y = y;
+      p.vx = Math.cos(a) * s;
+      p.vy = Math.sin(a) * s;
+      p.r = 1.5 + Math.random() * 2.5;
+      p.color = color;
+      p.life = 1;
+      p.decay = 1.8 + Math.random() * 1.2;
+      particles.length++;
     }
   }
 
@@ -382,6 +547,55 @@
       ctx.arc(r.x, r.y, ra, 0, Math.PI * 2);
       ctx.stroke();
     }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- danger vignette (tension layer) ----------
+  // A red radial vignette drawn at the screen edges. Intensity rises with
+  // time pressure and with a life lost (low lives). Pure CSS canvas — no DOM,
+  // one gradient + one fillRect per frame (only when intensity > 0.02).
+  // Layer order: above cells, below vignette (static edges) and fade.
+  function initDangerVignette() {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.45, W / 2, H / 2, Math.max(W, H) * 0.75);
+    g.addColorStop(0, 'rgba(255,60,50,0)');
+    g.addColorStop(1, 'rgba(255,60,50,1)'); // alpha is scaled by ctx.globalAlpha at draw time
+    dangerVign = g;
+  }
+  function drawDanger() {
+    if (state !== 'play') return;
+    // time pressure: 0 at full time → 1 at 0
+    const tp = 1 - (roundLimit > 0 ? (roundLimit - roundTime) / roundLimit : 0);
+    const base = Math.max(0, (tp - 0.45) / 0.55); // kicks in at 55% time left
+    // low lives amplify: 2 lives → ×0.6, 1 life → ×1.4
+    const lifeAmp = lives <= 1 ? 1.4 : 0.6;
+    const inten = Math.min(1, base * lifeAmp * 0.85);
+    if (inten < 0.02) return;
+    ctx.globalAlpha = inten * 0.42;
+    ctx.fillStyle = dangerVign;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- combo fire vignette (golden edges, ×4+) ----------
+  // When combo ≥ 4, golden edges glow around the screen — the "on fire" state.
+  // Contrasts with the red danger vignette (time pressure / low lives).
+  // Pre-cached gradient (one radial per resize), draw = globalAlpha + fillRect.
+  function initComboVignette() {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.40, W / 2, H / 2, Math.max(W, H) * 0.75);
+    g.addColorStop(0, 'rgba(255,210,126,0)');
+    g.addColorStop(1, 'rgba(255,210,126,1)'); // alpha scaled at draw time
+    comboVign = g;
+  }
+  function drawComboFire() {
+    if (state !== 'play' || combo < 4) return;
+    // Intensity scales with combo: ×4 = 0.25, ×5 = 0.35, ×6+ = 0.45 (cap)
+    const inten = Math.min(0.45, 0.15 + (combo - 4) * 0.05);
+    // Subtle pulse (2s cycle) so the golden edges "breathe" — alive, not static
+    const t = performance.now() * 0.001;
+    const pulse = 0.85 + 0.15 * Math.sin(t * 3.14);
+    ctx.globalAlpha = inten * pulse;
+    ctx.fillStyle = comboVign;
+    ctx.fillRect(0, 0, W, H);
     ctx.globalAlpha = 1;
   }
 
@@ -438,15 +652,26 @@
   }
 
   function stepParticles(dt) {
-    for (let i = particles.length - 1; i >= 0; i--) {
-      const p = particles[i];
+    // Compaction in place: iterate the ring forward; each live particle is
+    // moved to the next compacted slot (head + w). The iterator captures the
+    // count + head up front, so shrinking `length` mid-iteration is safe.
+    // No splice, no new objects — dead slots are simply overwritten later.
+    let w = 0;
+    for (const p of particles) {
       p.life -= dt * p.decay;
-      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      if (p.life <= 0) continue;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.vx *= (1 - 2.5 * dt);
       p.vy *= (1 - 2.5 * dt);
+      const dst = _pt[(particles._head + w) % PMAX];
+      if (dst !== p) {
+        dst.x = p.x; dst.y = p.y; dst.vx = p.vx; dst.vy = p.vy;
+        dst.r = p.r; dst.color = p.color; dst.life = p.life; dst.decay = p.decay;
+      }
+      w++;
     }
+    particles.length = w;
     if (shakeT > 0) shakeT -= dt;
     if (flashT > 0) flashT -= dt;
     if (pulseT > 0) pulseT -= dt;
@@ -469,8 +694,11 @@
 
   function drawTrails() {
     // batch: one stroke per cell, uniform alpha (cheaper than per-segment)
+    // Living cells: blue trails. Sleeping cells: a fainter, thinner lavender
+    // thread (drawn by drawSleeperTrail) — a subtle "dream drift" cue.
     for (const c of cells) {
-      if (c.dead || c.sleeping) continue;
+      if (c.dead) continue;
+      if (c.sleeping) { drawSleeperTrail(c); continue; }
       const n = c.trail.length;
       if (n < 2) continue;
       ctx.globalAlpha = 0.10;
@@ -479,6 +707,104 @@
       ctx.beginPath();
       ctx.moveTo(c.trail[0].x, c.trail[0].y);
       for (let i = 1; i < n; i++) ctx.lineTo(c.trail[i].x, c.trail[i].y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawSleeperTrail(c) {
+    // Sleeping cells: a short, slow, faint "silk" trail. Living cells already
+    // have a trail (drawTrails); sleepers previously had NONE, which made them
+    // visually static. A faint lavender thread (alpha 0.08, thinner than the
+    // living trails at 0.10) reads as "drifting in a deep dream" without
+    // giving the sleeper away — it's subtle by design. No save/restore.
+    const n = c.trail.length;
+    if (n < 2) return;
+    ctx.globalAlpha = 0.08;
+    ctx.strokeStyle = 'rgba(170,160,255,1)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(c.trail[0].x, c.trail[0].y);
+    for (let i = 1; i < n; i++) ctx.lineTo(c.trail[i].x, c.trail[i].y);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- hint sparkles (L15+) ----------
+  // Tiny golden stars that orbit the sleeper while the hint is active.
+  // 8 fixed slots (pre-allocated, zero per-frame allocation), each with its
+  // own angle, radius, size and phase. They orbit slowly (0.8 rad/s), pulse
+  // in size (sin), and twinkle in alpha. Only drawn when hintPulse > 0.1
+  // (fades in/out with the hint). Cost: 8 arcs + 8 cos/sin per frame — trivial.
+  const SPARK_N = 8;
+  const sparks = [];
+  for (let i = 0; i < SPARK_N; i++) {
+    sparks.push({
+      ang: (i / SPARK_N) * Math.PI * 2 + Math.random() * 0.5,
+      rad: 14 + Math.random() * 10,
+      size: 1.2 + Math.random() * 1.8,
+      phase: Math.random() * Math.PI * 2,
+      speed: 0.6 + Math.random() * 0.4,
+    });
+  }
+  function drawSparkles(c, t, alpha) {
+    // alpha: 0..1 — hintPulse (smooth fade in/out with the hint)
+    if (alpha < 0.05) return;
+    for (let i = 0; i < SPARK_N; i++) {
+      const s = sparks[i];
+      const a = s.ang + t * s.speed;
+      const px = c.x + Math.cos(a) * s.rad;
+      const py = c.y + Math.sin(a) * s.rad * 0.7; // slight ellipse
+      const tw = 0.5 + 0.5 * Math.sin(t * 3 + s.phase);
+      const r = s.size * (0.6 + 0.4 * tw) * alpha;
+      if (r < 0.3) continue;
+      ctx.globalAlpha = alpha * (0.4 + 0.6 * tw);
+      ctx.fillStyle = '#ffd27e';
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Eyes on the sleeper during a hint: two tiny "eyelids" that open smoothly
+  // with hintPulse (0 closed → 1 wide open). The sleeper "notices" the
+  // player's attention and half-wakes — a charming, gamey cue that the hint
+  // is working, without revealing its position before the hint fires.
+  // Cost: 4 arcs + 2 fills per hinted sleeper (only when hintPulse > 0.15).
+  function drawEyes(c, t, ap) {
+    if (ap < 0.15) return;
+    const openness = Math.min(1, ap * 1.2); // hintPulse 0.15 → eyes start, 1 → full
+    const er = cellR * 0.16;                 // eye radius
+    const ex = cellR * 0.42;                 // horizontal offset from center
+    const ey = -cellR * 0.12;                // slightly above center
+    // white of the eye (visible part grows with openness)
+    ctx.fillStyle = 'rgba(240,245,255,0.9)';
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(c.x + s * ex, c.y + ey, er * openness, er * 0.75 * openness, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // pupil (tiny dark dot, appears when eyes are mostly open)
+    if (openness > 0.55) {
+      const pa = (openness - 0.55) / 0.45; // 0 → 1 as eyes finish opening
+      ctx.globalAlpha = pa * 0.85;
+      ctx.fillStyle = '#1a2040';
+      for (const s of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(c.x + s * ex, c.y + ey, er * 0.38 * openness, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // faint eyelid line (closed state hint, always visible while hinted)
+    ctx.globalAlpha = 0.3 * openness;
+    ctx.strokeStyle = 'rgba(220,230,255,0.7)';
+    ctx.lineWidth = 1;
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(c.x + s * ex - er * 0.7, c.y + ey - er * 0.75 * openness);
+      ctx.lineTo(c.x + s * ex + er * 0.7, c.y + ey - er * 0.75 * openness);
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
@@ -512,6 +838,8 @@
         ? Math.max(2, driftSpeed() * ratio * (0.7 + Math.random() * 0.6))
         : (0.6 + Math.random() * 0.4) * driftSpeed(),
       dead: false,
+      fireRing: false, // "on fire" catch (combo ≥4): golden ring flag for draw()
+      fireAt: 0,
       trail: [],
       trailTick: 0,
       wobble: Math.random() * Math.PI * 2,
@@ -520,6 +848,51 @@
   }
 
   function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  // ---------- motion patterns (level 8+: shared center, per-cell angle → spiral) ----------
+  // One shared "orbit" angle for the whole field + a per-cell phase offset:
+  // cells form a rotating spiral / swirl that slowly expands and contracts
+  // (Lissajous on the angle speed, freq 0.35 vs 0.7). Far more organic than
+  // independent sin/cos drift and it reads as a living "cell colony".
+  // Per-frame: 1 shared Math.cos/sin + 2 cos/sin per cell (same cost as before).
+  //
+  // Field evolution:
+  //   L1–7  : independent drift
+  //   L8+   : single shared swirl ("colony") — one center, one orbit angle
+  //   L12+  : the swirl BIFURCATES into two counter-rotating centers (hard mode,
+  //           where lives drop to 1). Each cell is bound to the nearer center;
+  //           orbit A and orbit B rotate in opposite directions, so the field
+  //           shears against itself — a sleeper can be "carried" by one vortex
+  //           while its neighbours spin the other way, making it harder to
+  //           track without looking "chaotic" (each cell still has one stable
+  //           orbit; the whole field just has two beating hearts).
+  let motion = { spiral: false, dual: false, center: { x: 0, y: 0 }, orbit: 0, orbitB: 0 };
+
+  function initMotion() {
+    motion.spiral = level >= 8;
+    motion.dual = level >= 12;
+    motion.center = { x: W / 2, y: (74 + H) / 2 }; // middle of the play area (below HUD)
+    motion.orbit = Math.random() * Math.PI * 2;
+    motion.orbitB = Math.random() * Math.PI * 2; // second vortex's independent angle
+    // bind each cell to the nearer vortex center (used by draw() and step()).
+    // Dual: two centers. Single (L8–11): both "centers" collapse to motion.center
+    // so every cell binds to b=0 (the single swirl) — keeps the math uniform.
+    const dc = dualCenters();
+    const A = motion.dual ? dc[0] : motion.center;
+    const B = motion.dual ? dc[1] : motion.center;
+    for (const c of cells) c.b = (Math.abs(c.x - A.x) + Math.abs(c.y - A.y)) <= (Math.abs(c.x - B.x) + Math.abs(c.y - B.y)) ? 0 : 1;
+  }
+  // the two vortex centers for L12+ (symmetric left/right of the field middle)
+  function dualCenters() {
+    const cy = (74 + H) / 2;
+    const dx = Math.min(W, H) * 0.22;
+    return [
+      { x: W / 2 - dx, y: cy },
+      { x: W / 2 + dx, y: cy },
+    ];
+  }
+  // amplitude of the breathing (expansion) of the swirl
+  function swirlBreathe() { return Math.min(60, 26 + level * 2); }
 
   function cellCount() { return Math.min(20 + (level - 1) * 5, 40); }
   function sleeperCount() { return Math.min(1 + Math.floor((level - 1) / 3), 3); }
@@ -531,13 +904,20 @@
     cells = [];
     particles.length = 0;
     floats.length = 0;
+    ripples.length = 0;
     hintActive = false;
     demoMode = false;
+    winShown = false;
     const n = cellCount(), ns = sleeperCount();
     toCatch = ns; caught = 0;
     roundTime = 0; roundLimit = roundLimitSec();
     combo = 0; lastCatchAt = -99; comboBest = 0;
+    lives = levelLives();
+    slowmoT = 0;
+    lastTickSec = -1; // reset tick-tock throttle for the new round
+    updateLivesHud();
     updateComboHud();
+    initMotion();
     const margin = 40;
     const hudH = 64; // keep cells clear of the HUD strip on small screens
     const ratio = sleeperAmpRatio();
@@ -623,6 +1003,19 @@
       combo = 0;
       updateComboHud();
     }
+    // tick-tock: last 5 seconds of the round. Fires once per whole second
+    // (throttled by lastTickSec) so the player hears a sharp "tick" at 5, 4, 3,
+    // 2, 1s left. The final second is louder + higher (the last beat). This runs
+    // in updateHud (called every frame in step), so it tracks the live roundTime
+    // and respects pause (step returns early while paused → updateHud not called).
+    if (state === 'play' && !paused && roundLimit > 0) {
+      const remain = roundLimit - roundTime;
+      const sec = Math.ceil(remain);
+      if (remain <= 5.05 && sec <= 5 && sec >= 1 && sec !== lastTickSec) {
+        lastTickSec = sec;
+        sfx.tick(sec <= 1);
+      }
+    }
   }
   function updateComboHud() {
     if (combo >= 2) {
@@ -652,27 +1045,58 @@
   // ---------- step ----------
   function step(dt) {
     if (paused) return;
+    // slow-mo: scale dt down during the feedback window after a mis-tap
+    if (slowmoT > 0) {
+      slowmoT -= dt;
+      dt *= 0.35; // 35% speed — enough to feel the hit, not enough to be usable
+    }
     stepAmbient(dt);
+    // Fade runs in ALL states, not just 'play'. After a win the state is 'win'
+    // for the 0.45s celebration; the level-transition fade (startFadeToLevel)
+    // and its winShown clock (fadeT → nextLevelCb) must decay at full rate even
+    // while state !== 'play', or the fade crawls at 1/3 speed behind the
+    // dt-clamped non-play branch and the transition takes ~1.5s instead of 0.5s.
+    stepFade(dt);
     if (state !== 'play') {
       if (demoMode) { roundTime += dt; stepDemo(dt); }
+      stepBloom(dt); // let the round-end celebration play out behind the overlay
       stepParticles(dt);
       return;
     }
     roundTime += dt;
     if (roundTime >= roundLimit) { loseRound('таймер'); return; }
 
-    // Hint system: activate after delay
+    // Hint system: activate after delay. On L10+ the hint goes INTERMITTENT:
+    // it blinks on for 2.4s, off for 1.4s, on again — so it keeps guiding the
+    // player without pinning the sleeper's position the whole round (the
+    // constant L1-9 pulse was a free "spotlight" on harder levels).
     const hintDelay = level >= 10 ? 5 : 8;
-    if (!hintActive && roundTime >= hintDelay) {
-      hintActive = true;
-      sfx.hint();
-      // Visual pulse for all sleeping cells
+    if (!hintActive && roundTime >= hintDelay) hintActive = true;
+    if (hintActive) {
+      if (!sfx.hintPlayed) { sfx.hint(); sfx.hintPlayed = true; }
+      const phase = level >= 10 ? ((roundTime - hintDelay) % 3.8) : 0;
+      const on = level >= 10 ? phase < 2.4 : true;
       for (const c of cells) {
-        if (c.sleeping && !c.dead) {
-          c.hintPulse = 1; // trigger pulse animation
+        if (!c.sleeping || c.dead) continue;
+        if (on) {
+          // ramp up while blinking on (smooth rise, no pop)
+          c.hintPulse = Math.min(1, c.hintPulse + dt * 2.2);
+        } else {
+          c.hintPulse = 0; // blink off — the sleeper returns to its normal glow
         }
       }
     }
+
+    // spiral motion: advance the shared orbit angle(s) once per frame
+    if (motion.spiral) {
+      motion.orbit += dt * 0.3;
+      if (motion.dual) motion.orbitB -= dt * 0.3; // counter-rotation: the two vortices beat against each other
+    }
+    // precompute the dual-vortex centers once per frame (no per-cell allocation).
+    // Allocated whenever the spiral path is active, so `dcs[1]` is always valid
+    // for a cell bound to center B — even on L8–11 where dual=false (b is 0 there,
+    // but the reference must not be null).
+    let dcs = motion.spiral ? dualCenters() : null;
 
     for (const c of cells) {
       if (c.dead) continue;
@@ -681,12 +1105,34 @@
         const wAmp = 1.5;
         c.x += Math.cos(c.wobble) * wAmp * dt;
         c.y += Math.sin(c.wobble * 0.7) * wAmp * dt;
+        // Trail for sleeping cells: short, slow, sparse (every 4th frame,
+        // max 6 points) — a faint "dream drift" thread, distinct from the
+        // living cells' blue trails. Cheap: 1 push + occasional shift.
+        c.trailTick++;
+        if (c.trailTick % 4 === 0) {
+          c.trail.push({ x: c.x, y: c.y });
+          if (c.trail.length > 6) c.trail.shift();
+        }
         continue;
       }
       c.phase += dt * 0.9;
       c.phase2 += dt * 0.7;
-      c.x += Math.cos(c.phase) * c.amp * dt;
-      c.y += Math.sin(c.phase2) * c.amp * dt * 0.8;
+      if (motion.spiral) {
+        // spiral/swirl: shared orbit angle(s) + per-cell phase offset → a rotating
+        // colony that breathes in and out. L12+: two counter-rotating centers —
+        // the cell orbits its bound center (b=0 → orbit, b=1 → orbitB), so the
+        // field shears against itself around the two vortices.
+        const orbit = c.b === 1 ? motion.orbitB : motion.orbit;
+        const center = c.b === 1 ? dcs[1] : motion.center;
+        const breathe = 1 + 0.18 * Math.sin(orbit * 0.5 + c.phase2);
+        const ang = orbit + c.phase;
+        const rr = (0.10 + 0.30 * (0.5 + 0.5 * Math.sin(c.phase2))) * Math.min(W, H) * breathe;
+        c.x = center.x + Math.cos(ang) * rr;
+        c.y = center.y + Math.sin(ang * 0.7) * rr * 0.7;
+      } else {
+        c.x += Math.cos(c.phase) * c.amp * dt;
+        c.y += Math.sin(c.phase2) * c.amp * dt * 0.8;
+      }
       if (c.x < 10) c.x = W - 10; if (c.x > W - 10) c.x = 10;
       if (c.y < 74) c.y = H - 10; if (c.y > H - 10) c.y = 74;
       c.trailTick++;
@@ -696,7 +1142,6 @@
       }
     }
     stepParticles(dt);
-    stepFade(dt);
     updateHud();
   }
 
@@ -711,18 +1156,45 @@
     score += bonus;
     saveBest();
     sfx.round();
+    // Celebration bloom: each surviving cell releases — a small burst at its
+    // position + a staggered shrink-out (stepBloom/drawBloom run behind the
+    // win overlay). Staggered 18ms apart (40 cells → ~0.72s wave) so the field
+    // "pops" in a wave rather than vanishing at once.
+    let bi = 0;
     for (const c of cells) {
-      if (!c.dead) spawnBurst(c.x, c.y, '#8ff0c8', 12, 120);
+      if (c.dead) continue;
+      c.bloomOn = true;      // dedicated "started" flag (bloomT===0 is falsy)
+      c.bloomT = 0;
+      c.bloomDelay = bi++ * 0.018; // stagger: 18ms apart (40 cells → ~0.72s wave)
+      spawnBurst(c.x, c.y, '#8ff0c8', 5, 90);
     }
     triggerFlash('rgba(143,240,200,0.12)', 0.5);
     triggerShake(3, 0.3);
     haptic([35, 60, 35, 60, 80]);
     updateHud();
     const sub = 'Бонус: ' + speedBonus + (comboBest >= 2 ? '  ·  комбо ×' + comboBest + '  +' + comboBonus : '');
-    showOverlay('Все спящие пойманы!', sub, 'Счёт: ' + score, 'Дальше (ур. ' + (level + 1) + ')', () => {
-      level++;
-      startFadeToLevel();
-    });
+    // Delay the overlay ~0.45s so the celebration plays out on a live field
+    // first (bloom is ~0.55s, so the overlay fades in as the last cells pop).
+    // The setTimeout RE-CALLS showOverlay (not just sets a flag): the first
+    // showOverlay below returns early while winShown is false, and this is the
+    // callback that actually reveals the overlay. (Before: the callback only
+    // set winShown=true without re-calling showOverlay, so the win overlay
+    // NEVER appeared — the player was stranded on an empty field.)
+    const winTitle = 'Все спящие пойманы!';
+    const winBtn = 'Дальше (ур. ' + (level + 1) + ')';
+    const winCb = () => { level++; startFadeToLevel(); };
+    // revealWinOverlay: set winShown + reveal. Called by the setTimeout (real
+    // browser) and by the test harness (synchronous headless run, where the
+    // setTimeout never fires). The first showOverlay below returns early while
+    // winShown is false; this is what actually reveals the overlay.
+    const revealWinOverlay = () => {
+      winShown = true;
+      showOverlay(winTitle, sub, 'Счёт: ' + score, winBtn, winCb, true);
+    };
+    setTimeout(revealWinOverlay, 450);
+    showOverlay(winTitle, sub, 'Счёт: ' + score, winBtn, winCb, true);
+    // expose for the headless test (no-op in the real game, which uses the timer)
+    window.__revealWin = revealWinOverlay;
   }
 
   function startFadeToLevel() {
@@ -732,6 +1204,17 @@
       setupLevel();
       fadingOut = false;
       fadeT = 1;
+      // Level-up notification: floating text at screen center during the
+      // fade-in so the player sees the new level number (not just the HUD
+      // digit changing). Appears at 60% of the screen height (below HUD,
+      // above center) — reads clearly against the dark fade background.
+      spawnFloat(W / 2, H * 0.58, 'Уровень ' + level, '#c8b8ff', 22 + Math.min(10, level));
+      // L10+: gold notification + a small burst of golden particles at the
+      // notification position — the level-up "feels bigger" on hard levels.
+      if (level >= 10) spawnBurst(W / 2, H * 0.58, '#ffd27e', 12, 80);
+      // Subtle flash to emphasize the transition (light blue, brief; warmer on L10+)
+      triggerFlash(level >= 10 ? 'rgba(255,210,126,0.07)' : 'rgba(200,184,255,0.06)', 0.3);
+      sfx.fade(); // audio anchor for the fade transition
     };
   }
 
@@ -776,7 +1259,12 @@
     ovBtn.after(back);
   }
 
-  function showOverlay(title, sub, big, btn, cb) {
+  // showOverlay defers a WIN's overlay (winRound's setTimeout flips winShown
+  // after ~0.45s so the celebration bloom plays out on a live field first).
+  // All other overlays (pause, loss, menu) must show IMMEDIATELY — a loss in
+  // particular used to be silently dropped because winShown was false,
+  // leaving the player stuck on a dead black screen with no way to recover.
+  function showOverlay(title, sub, big, btn, cb, defer) {
     paused = false;
     btnPause.textContent = '⏸';
     btnPause.style.display = 'none';
@@ -785,6 +1273,8 @@
     overlay.querySelector('h1').textContent = title;
     ovBtn.textContent = btn;
     ovBtn.onclick = () => { audio(); overlay.classList.add('hidden'); cb(); };
+    // Only a win defers its overlay; pause/loss/menu show immediately.
+    if (defer && !winShown) return;
     overlay.classList.remove('hidden');
   }
 
@@ -796,7 +1286,7 @@
     setupDemo();
     showMenuBest();
     showOverlay('Спящие клетки',
-      'Все клетки дрейфуют — пара из них спит. Найди и тапни только спящих.\nТап по «живой» = раунд сгорел.',
+      'Все клетки дрейфуют — пара из них спит. Найди и тапни только спящих.\nТап по «живой» = −жизнь (2 жизни).',
       score > 0 ? 'Счёт: ' + score + '  ·  🏆 ' + best : '',
       'Играть', () => { level = 1; score = 0; overlay.classList.add('hidden'); setupLevel(); });
   }
@@ -848,12 +1338,15 @@
       else combo = 1;
       lastCatchAt = roundTime;
       if (combo > comboBest) comboBest = combo;
+      // "on fire" catch: the sleeper dies burning in a golden ring (draw loop)
+      if (combo >= 4) { best.fireRing = true; best.fireAt = roundTime; }
       const bonus = 25 * level * (combo - 1);
       score += bonus;
       flashEl(hud.score);
       sfx.catch();
       haptic(combo >= 2 ? [45] : 28);
       if (combo >= 2) beep(800 + combo * 180, 0.08, 'sine', 0.1, 1100 + combo * 180);
+      if (combo >= 4) sfx.fire();
       spawnRipple(x, y, true);
       spawnBurst(best.x, best.y, combo >= 2 ? '#ffd27e' : '#cfe4ff', 18, 180);
       if (combo >= 2) {
@@ -873,9 +1366,39 @@
       spawnBurst(best.x, best.y, '#ff6050', 10, 100);
       triggerFlash('rgba(255,80,60,0.12)', 0.3);
       triggerShake(4, 0.25);
-      loseRound('тап по «живой» клетке');
+      if (loseLife()) {
+        loseRound('тап по «живой» клетке');
+      } else {
+        // survived: floating text so the player knows a life was spent
+        spawnFloat(best.x, best.y - 26, '−жизнь', '#ff9d7e', 15);
+      }
     }
   }
+  // Test-only debug hooks: let a headless harness reach closure-private state
+  // (the sleeper's position), force a fresh level, and advance the win-defer
+  // clock (winShown is set by a real setTimeout(450) which never fires in a
+  // synchronous headless run). No-ops in the real game.
+  Object.defineProperty(window, '__sleeper', {
+    enumerable: false,
+    get() {
+      if (state !== 'play') return null;
+      const s = cells.find(c => c.sleeping && !c.dead);
+      return s ? { x: s.x, y: s.y } : null;
+    },
+  });
+  Object.defineProperty(window, '__forceLevel', {
+    enumerable: false,
+    get() {
+      return (n) => {
+        level = n; score = 0;
+        overlay.classList.add('hidden');
+        // reset fade state so a stale transition from a prior probe doesn't
+        // interfere with the win → next-level fade in the test
+        fadingOut = false; fadeT = 0; nextLevelCb = null;
+        setupLevel();
+      };
+    },
+  });
   canvas.addEventListener('pointerdown', e => {
     const r = canvas.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
@@ -901,7 +1424,7 @@
   canvas.addEventListener('pointerleave', () => { cursor.active = false; });
 
   // ---------- render ----------
-  function draw() {
+  function draw(dt) {
     ctx.save();
     if (shakeT > 0) {
       // smoothstep decay: fast start, gentle end — no abrupt stop
@@ -933,6 +1456,23 @@
     // ambient background motes (deep layer)
     drawAmbient();
 
+    // dual-vortex centers (L12+): a faint glow ring at each vortex so the two
+    // beating hearts read as distinct — a subtle structural cue, not a spoiler
+    if (motion.dual && state === 'play') {
+      const dc = dualCenters();
+      const t0 = performance.now() * 0.001;
+      for (const cc of dc) {
+        const gr = cellR * 4.5 + Math.sin(t0 * 0.8) * 3;
+        ctx.beginPath();
+        ctx.arc(cc.x, cc.y, gr, 0, Math.PI * 2);
+        const gg = ctx.createRadialGradient(cc.x, cc.y, 1, cc.x, cc.y, gr);
+        gg.addColorStop(0, 'rgba(126,160,255,0.10)');
+        gg.addColorStop(1, 'rgba(126,160,255,0)');
+        ctx.fillStyle = gg;
+        ctx.fill();
+      }
+    }
+
     // trails
     drawTrails();
 
@@ -940,16 +1480,36 @@
     const t = performance.now() * 0.001;
     const field = demoMode ? demoCells : cells;
     for (const c of field) {
-      if (c.dead) continue;
+      if (c.dead) {
+        // "on fire" ring keeps drawing on the DEAD sleeper's corpse (the catch
+        // is the moment it burns). Everything else on dead cells is skipped.
+        if (c.fireRing && state === 'play') {
+          const fk = Math.min(1, (roundTime - c.fireAt) / 0.45);
+          if (fk < 1) {
+            const fe = 1 - (1 - fk) * (1 - fk); // ease-out: fast ring, gentle close
+            ctx.globalAlpha = (1 - fk) * 0.8;
+            ctx.lineWidth = 2.5 * (1 - fk) + 0.5;
+            ctx.strokeStyle = '#ffd27e';
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, cellR + fe * cellR * 6, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          } else {
+            c.fireRing = false;
+          }
+        }
+        continue;
+      }
       const sc = spawnScale(c);
       if (sc <= 0.01) continue;
       const pulse = c.sleeping ? 0.9 + 0.1 * Math.sin(t * 1.5 + c.phase) : 1;
       const r = cellR * pulse * sc;
 
-      // Hint pulse effect: stronger pulse when hint is active
+      // Hint pulse effect: stronger pulse when hint is active.
+      // Decay uses dt (was 0.02/frame — framerate-dependent: faster screens
+      // faded the hint quicker).
       if (c.sleeping && c.hintPulse > 0) {
-        // Decay the hint pulse
-        c.hintPulse = Math.max(0, c.hintPulse - 0.02);
+        c.hintPulse = Math.max(0, c.hintPulse - dt * 1.4);
         const hintBoost = 1 + 0.3 * Math.sin(t * 8) * c.hintPulse;
         const hintR = r * hintBoost;
 
@@ -976,6 +1536,10 @@
         ctx.stroke();
 
         if (c.hintPulse > 0.5) drawZzz(c);
+        // L15+: golden sparkles orbit the sleeper (fades with hintPulse)
+        if (level >= 15) drawSparkles(c, t, c.hintPulse);
+        // Eyes open as the hint ramps up — the sleeper "notices" you
+        drawEyes(c, t, c.hintPulse);
         continue;
       }
 
@@ -1008,14 +1572,40 @@
       ctx.lineWidth = 1;
       ctx.stroke();
 
+      // inner core + shimmer: the living cell's bright nucleus — a small white
+      // highlight at the upper-left (the "light source" of the radial gradient),
+      // so the cell reads as a luminous orb rather than a flat disk. Sleeping
+      // cells deliberately get NO core: they stay dim and matte, which sharpens
+      // the living-vs-sleeping contrast the player must read. Cost: 1 arc +
+      // 1 fill per living cell (no gradient, no shadowBlur — cheap).
+      if (!c.sleeping) {
+        const shimmer = 0.5 + 0.5 * Math.sin(t * 2.2 + c.phase); // per-cell phase → no sync
+        const cr = r * 0.34;
+        ctx.globalAlpha = 0.45 + 0.25 * shimmer;
+        ctx.beginPath();
+        ctx.arc(c.x - r * 0.28, c.y - r * 0.28, cr, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(235,245,255,0.9)';
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
       if (c.sleeping) drawZzz(c);
     }
+
+    // round-end celebration bloom (surviving cells shrink out + release ring)
+    drawBloom();
 
     // particles
     drawParticles();
 
     // tap ripples (feedback at pointer)
     drawRipples();
+
+    // danger vignette (time pressure + low lives → red edges)
+    drawDanger();
+
+    // combo fire vignette (golden edges, ×4+)
+    drawComboFire();
 
     // floating combo text
     drawFloats();
@@ -1056,12 +1646,31 @@
   }
 
   // ---------- loop ----------
+  // Frame pacing: dt clamped to 1/30s so a slow frame (GC, tab switch) can't
+  // teleport cells. FPS meter (desktop, pointer:fine) sampled over a 0.5s
+  // window; shown as a small badge in the corner for perf monitoring.
   let last = performance.now();
+  let fpsAcc = 0, fpsN = 0, fps = 60, fpsLast = 0;
+  const showFps = (typeof matchMedia !== 'undefined') && matchMedia('(pointer: fine)').matches;
   function loop(t) {
-    const dt = Math.min((t - last) / 1000, 0.033);
+    const raw = (t - last) / 1000;
+    const dt = Math.min(raw, 0.033);
     last = t;
+    if (showFps && raw > 0) {
+      fpsAcc += raw; fpsN++;
+      if (fpsAcc >= 0.5) { fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+    }
     step(dt);
-    draw();
+    draw(dt);
+    if (showFps && t - fpsLast > 250) {
+      fpsLast = t;
+      ctx.font = '10px monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = fps >= 55 ? 'rgba(120,180,120,0.55)' : 'rgba(255,140,90,0.7)';
+      ctx.fillText(fps + ' fps', W - 10, 8);
+      ctx.textBaseline = 'alphabetic';
+    }
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
