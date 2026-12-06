@@ -1,5 +1,46 @@
 # Sleeper Cells — dev log
 
+## 2026-12-06 01:07 UTC — Settle whoosh (down-sweep "breath-out" при переходе на уровень)
+
+**Что сделано:**
+При переходе на новый уровень (fade-in после «Дальше») теперь играет **settle whoosh** — filtered noise-sweep с bandpass, который идёт **ВНИЗ** (2000 → 200 Гц, 0.4s). Это зеркало win-whoosh (200 → 2000 Гц в `sfx.round`): поле «выдыхает» в новый уровень — мягкий breath-out. Звуковой переход теперь двусложный: up-sweep (whoosh из `sfx.fade`) + down-sweep (settle) — «вдох/выдох» между раундами.
+
+**Детали:**
+- **`settleWhoosh()`:** новая функция (после fade-state, до effects). Та же архитектура, что и whoosh-хвост win-фанфар: noise buffer (0.4s) → `BiquadFilter` bandpass (2000 → 200 Hz, exponentialRamp, Q=1.0) → gain envelope (0 → 0.035 @ 35% → 0). One-shot: buffer source останавливает себя. Try/catch guard. Создаётся только при событии (смена уровня) — ноль нагрузки в кадре.
+- **Вызов:** в `startFadeToLevel().nextLevelCb()` — сразу после `sfx.fade()`. Оба whoosh'а играют на переходе: up-sweep (0.35s) + down-sweep (0.4s) — перекрываются, образуя «дыхание».
+- **Стоимость:** 1 noise buffer + 1 BiquadFilter + 1 Gain + 1 BufferSource на смену уровня (раз в ~20-30s). Web Audio асинхронен — 60fps не страдает.
+- **Когерентность:** тот же паттерн, что у `whoosh()` в win-фанфарах (noise + bandpass + envelope) — единый звуковой словарь. Направление sweep'а — семантический маркер: вверх = «подъём» (победа), вниз = «оседание» (новый уровень).
+
+**Почему именно это:**
+Из «что можно дальше» в логах — «Sound: ambient music loop (пока только SFX + drone + whoosh)» упоминается 3+ раза. Это **звук + красота**: transition между уровнями сейчас имеет только один whoosh (up-sweep из `sfx.fade`), и он звучит как «открытие». Settle whoosh (down-sweep) закрывает переход — «поле осело, новый раунд начался». Двусложный переход (вдох/выдох) — более полнотный звуковой якорь, без добавления новой звуковой категории (тот же whoosh-паттерн, другое направление). Дешёвый (1 buffer-source на событие), работает каждый переход.
+
+**Тестирование (Node-syntax + Node-suites + headless браузер 780×380 + mobile 390×700):**
+- [x] `node --check` на извлечённом скрипте — SYNTAX_OK
+- [x] `node test.mjs` — 15/15 PASS (92117 frames, 1638ms, maxFrame=1ms)
+- [x] `node test-win.mjs` — 5/5 PASS (win → overlay → L2 за 518ms)
+- [x] Headless: игра загружается, **0 JS-ошибок** (`window.__errs=[]`) на всём протяжении
+- [x] Полный цикл: старт (L1, ●●, timer 28) → `__forceLevel(1)` → тап по спящей (caught 1/1, score 252) → win overlay «Все спящие пойманы!» → «Дальше (ур. 2)» → **L2** (caught 0/1, 0 ошибок)
+- [x] L1→L2 transition: `nextLevelCb` → `sfx.fade()` + `settleWhoosh()` — оба вызываются (source check: `settleWhoosh_def`✓, `settleWhoosh_call`✓, `downSweep`✓)
+- [x] Pause: ⏸ → «Пауза» → resume → таймер идёт → 0 ошибок
+- [x] Resize: mobile 390×700, canvas адаптируется (390×700) → 0 ошибок
+- [x] Source: `function settleWhoosh` (def) + `settleWhoosh();` (call) + `exponentialRampToValueAtTime(200, ac.currentTime + dur)` (down-sweep) — все в shipped-скрипте
+- ⚠️ Аудио не проверяется в headless (нет аудио-выхода) — settle whoosh не слышен. Но код-путь идентичен существующему whoosh (тот же noise buffer + BiquadFilter + gain envelope, только направление sweep'а обратное). В реальном браузере down-sweep звучит при каждом переходе на уровень.
+
+**Оценка:**
+- **Что стало лучше:**
+  - Переход между уровнями теперь **двусложный звуково**: up-sweep (fade) + down-sweep (settle) — «вдох/выдох» между раундами
+  - Down-sweep «закрывает» переход — поле «оседает» в новый уровень, не «висит» в воздухе
+  - Звуковой словарь когерентен: тот же whoosh-паттерн (noise + bandpass + envelope), направление — семантический маркер (вверх = подъём, вниз = оседание)
+  - Ноль canvas-нагрузки: Web Audio асинхронен, 1 buffer-source на событие (раз в ~20-30s)
+  - Ноль аллокаций в кадре: buffer создаётся/удаляется только при смене уровня
+- **Что можно дальше:**
+  - Sound: ambient music loop (пока только SFX + drone + whoosh) — главный оставшийся звуковой слой
+  - На L20+ — третий вихрь или смена направления вращения
+  - Celebration: на L10+ — более длинный bloom (0.8s) + золотые частицы
+  - Combo fire: при ×6+ — частицы-искры по краям (дополнительный слой)
+  - FPS-метр: добавить avg/min/max (не только текущий FPS)
+  - Tick-tock: на L12+ (hard mode, 1 жизнь) — тики громче/чаще (каждые 0.5s)
+
 ## 2026-12-06 00:50 UTC — Level-up notification: gold burst + flash на L10+
 
 **Что сделано:**
