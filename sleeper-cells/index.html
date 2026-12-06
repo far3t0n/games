@@ -473,6 +473,38 @@
   // transition fade between levels
   let fadeT = 0, fadeDur = 0.5, fadingOut = false, nextLevelCb = null;
 
+  // level-transition whoosh: a filtered noise-sweep whose band sweeps DOWN
+  // (2000 → 200 Hz), the mirror of the level-UP whoosh (200 → 2000) in
+  // sfx.round. The field "settles" into the new level — a soft breath-out.
+  // One-shot buffer source, created on demand (level change only), zero
+  // per-frame cost. Reuses the same noise-buffer + bandpass pattern as
+  // sfx.round's whoosh tail, so the audio vocabulary stays coherent.
+  function settleWhoosh() {
+    try {
+      const ac = audio();
+      if (!ac) return;
+      const dur = 0.4;
+      const bufSize = Math.floor(ac.sampleRate * dur);
+      const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2000, ac.currentTime);
+      bp.frequency.exponentialRampToValueAtTime(200, ac.currentTime + dur);
+      bp.Q.value = 1.0;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0, ac.currentTime);
+      g.gain.linearRampToValueAtTime(0.035, ac.currentTime + dur * 0.35);
+      g.gain.linearRampToValueAtTime(0, ac.currentTime + dur);
+      src.connect(bp); bp.connect(g); g.connect(ac.destination);
+      src.start();
+      src.stop(ac.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+
   // ---------- effects ----------
   // Particle pool (ring buffer): fixed-capacity, no array grow/shrink, no GC
   // pressure on long sessions. `particles` is a plain object (head + count)
@@ -1214,7 +1246,10 @@
       if (level >= 10) spawnBurst(W / 2, H * 0.58, '#ffd27e', 12, 80);
       // Subtle flash to emphasize the transition (light blue, brief; warmer on L10+)
       triggerFlash(level >= 10 ? 'rgba(255,210,126,0.07)' : 'rgba(200,184,255,0.06)', 0.3);
-      sfx.fade(); // audio anchor for the fade transition
+      sfx.fade(); // audio anchor for the fade transition (up-sweep)
+      // settle breath: a DOWN-sweep whoosh as the field settles into the new
+      // level (mirror of the win whoosh's up-sweep) — "the field exhales"
+      settleWhoosh();
     };
   }
 
