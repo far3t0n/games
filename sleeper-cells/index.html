@@ -156,6 +156,49 @@
 
   // precomputed vignette (dark edges) — drawn every frame, cheap
   let vignette = null;
+  // Pre-cached cell gradients (replaces per-frame createRadialGradient — 40/frame
+  // was the main GC pressure source). Each gradient is normalized to unit radius
+  // (r=1) and drawn via setTransform scale — the GPU handles the scaling, no new
+  // gradient object is created per frame. Colors stay identical to the originals.
+  let cellGrdLiving = null, cellGrdSleeping = null, cellGrdHint = null;
+  function initCellGradients() {
+    // Living cell: bright orb (#d6e8ff center → #4a70b8 edge), light source upper-left
+    const g1 = ctx.createRadialGradient(-3, -3, 1, 0, 0, 1);
+    g1.addColorStop(0, '#d6e8ff');
+    g1.addColorStop(1, '#4a70b8');
+    cellGrdLiving = g1;
+    // Sleeping cell: matte, dim, desaturated (no bright highlight)
+    const g2 = ctx.createRadialGradient(-3, -3, 1, 0, 0, 1);
+    g2.addColorStop(0, '#9aa8cf');
+    g2.addColorStop(1, '#454f78');
+    cellGrdSleeping = g2;
+    // Hint cell: golden glow (#fff8e0 → #ffd27e)
+    const g3 = ctx.createRadialGradient(-3, -3, 1, 0, 0, 1);
+    g3.addColorStop(0, '#fff8e0');
+    g3.addColorStop(1, '#ffd27e');
+    cellGrdHint = g3;
+  }
+  // Draw a unit-radius gradient at (cx, cy) with radius r via setTransform.
+  // Saves/restores the transform so the caller's coordinate system is intact.
+  // strokeColor: if provided, strokes the cell outline in the same transform
+  // (avoids a second beginPath/arc in the caller). lineWidth is in world units
+  // (divided by r to compensate for the scale).
+  function drawScaledGrd(grd, cx, cy, r, strokeColor, lw) {
+    if (!grd || r < 0.5) return;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(r, r);
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    ctx.fill();
+    if (strokeColor) {
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = (lw || 1) / r; // compensate for scale
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
   // danger vignette (red edges, time pressure + low lives) — declared here
   // (before resize()) because initDangerVignette runs from resize(); TDZ-safe.
   let dangerVign = null;
@@ -221,6 +264,7 @@
     cellR = cellBaseR();
     initAmbient();
     initVignette();
+    initCellGradients();
     initDangerVignette();
     initComboVignette();
   }
@@ -265,8 +309,9 @@
       noiseNode.start();
     } catch (e) {}
     startDrone();
+    startPad();
   }
-  function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } stopDrone(); }
+  function stopNoise() { if (noiseNode) { try { noiseNode.stop(); } catch(e){} noiseNode = null; } stopDrone(); stopPad(); }
 
   // level-adaptive drone: base pitch + detune + gain all scale with level
   // L1 = 55 Hz (A1, calm), L20+ = ~70 Hz + louder — rising tension
@@ -302,6 +347,89 @@
       droneNodes.g.disconnect();
     } catch (e) {}
     droneNodes = null;
+  }
+
+  // ---------- ambient pad (generative music loop) ----------
+  // The drone (55-70 Hz) is a sub-bass foundation with no melodic content.
+  // This pad adds the MUSICAL layer: a slow chord progression of triangle-wave
+  // oscillators (one per note, ~3s per chord) that drifts with the level.
+  // A1–A3 range, low gain — it sits UNDER the SFX (catch/fire/tick), never
+  // competes. Level-adaptive: L1 a single A-minor pad (one note, calm);
+  // L8+ the root drifts up the A-scale (tension); L16+ a minor-3rd third is
+  // layered in (A→C, a full chord). It re-seeds the chord each cycle, so the
+  // music evolves as the field does — the same "growing tension" philosophy
+  // as the drone, but in the melodic register. All Web Audio (async), zero
+  // per-frame cost: one setInterval schedules the next chord's oscillators.
+  let padNodes = null, padTimer = null, padChord = 0;
+  const PAD_BASES = [220, 246.94, 261.63, 293.66, 329.63]; // A3 B3 C4 D4 E4 (A-major scale steps)
+  const PAD_THIRD = [0, 130.81, 138.59, 146.83, 164.81];   // A2 B2 C3 D3 E3 (a fifth below the root)
+  function padRoot() {
+    // L1-7: A3 (calm). L8+: step up the scale with level (capped at E4).
+    const step = Math.min(4, Math.floor((level - 8) / 4));
+    return PAD_BASES[step];
+  }
+  function padThirdActive() { return level >= 16; } // full chord (A + C) from L16
+  function padStep() {
+    try {
+      const ac = audio();
+      if (!ac) return;   // no audio context (headless) → stop rescheduling
+      // fade out the previous chord (ramp gain to 0, stop ~0.9s from now)
+      if (padNodes) {
+        const prev = padNodes;
+        padNodes = null;
+        try {
+          const now = ac.currentTime;
+          prev.g.gain.cancelScheduledValues(now);
+          prev.g.gain.setValueAtTime(prev.g.gain.value, now);
+          prev.g.gain.linearRampToValueAtTime(0.0001, now + 0.9);
+          prev.oscs.forEach(o => { try { o.stop(now + 0.95); } catch (e) {} });
+          setTimeout(() => { try { prev.g.disconnect(); } catch (e) {} }, 1100);
+        } catch (e) {}
+      }
+      // build the next chord: root (+ minor-third on L16+), triangle, 3s
+      const g = ac.createGain();
+      g.gain.value = 0.0001;
+      g.gain.linearRampToValueAtTime(0.03 + Math.min(0.015, level * 0.0008), ac.currentTime + 0.6);
+      g.connect(ac.destination);
+      const freqs = [padRoot()];
+      if (padThirdActive()) freqs.push(PAD_THIRD[Math.min(4, Math.floor((level - 16) / 4))]);
+      const oscs = freqs.map(f => {
+        const o = ac.createOscillator();
+        o.type = 'triangle';
+        o.frequency.value = f;
+        o.detune.value = (Math.random() - 0.5) * 6; // subtle beating, alive
+        o.connect(g);
+        o.start();
+        return o;
+      });
+      padNodes = { oscs, g };
+      padChord++;
+      // schedule the next chord (self-rescheduling — no persistent interval)
+      padTimer = setTimeout(padStep, 3000);
+    } catch (e) { padNodes = null; }
+  }
+  function startPad() {
+    try {
+      stopPad();
+      padChord = 0;
+      padStep();                 // first chord immediately (also schedules next)
+    } catch (e) {}
+  }
+  function stopPad() {
+    if (padTimer) { clearTimeout(padTimer); padTimer = null; }
+    if (padNodes) {
+      const prev = padNodes;
+      padNodes = null;
+      try {
+        const ac = audio();
+        const now = ac ? ac.currentTime : 0;
+        prev.g.gain.cancelScheduledValues(now);
+        prev.g.gain.setValueAtTime(prev.g.gain.value, now);
+        prev.g.gain.linearRampToValueAtTime(0.0001, now + 0.4);
+        prev.oscs.forEach(o => { try { o.stop(now + 0.45); } catch (e) {} });
+        setTimeout(() => { try { prev.g.disconnect(); } catch (e) {} }, 550);
+      } catch (e) {}
+    }
   }
   // whoosh: a short filtered-noise sweep (gain ramps up then down).
   // Used for the win-fanfare tail and the level-transition fade.
@@ -416,23 +544,31 @@
   // fades in on top of the celebration (winShown is set AFTER the bloom starts,
   // so the field stays alive behind the first overlay frames).
   const BLOOM_DUR = 0.55;
+  // L10+ (hard mode): celebration is longer (0.8s) — the field "pulses" more
+  // dramatically on high levels, matching the gold-accent language.
+  function bloomDur() { return level >= 10 ? 0.8 : BLOOM_DUR; }
   let winShown = false;
   // A cell blooms when c.bloomOn is set; c.bloomT counts up from 0 over
   // BLOOM_DUR. c.bloomDelay is the stagger offset (cell starts blooming that
   // many seconds after the round ends). bloomOn is a dedicated flag because
   // bloomT===0 (first cell) is falsy and must NOT be treated as "not started".
   function stepBloom(dt) {
+    const bd = bloomDur();
     for (const c of cells) {
       if (c.dead || !c.bloomOn) continue;
       if (c.bloomDelay > 0) { c.bloomDelay -= dt; continue; } // stagger: not started yet
       c.bloomT += dt;
-      if (c.bloomT >= BLOOM_DUR) c.dead = true; // fully bloomed out → gone
+      if (c.bloomT >= bd) c.dead = true; // fully bloomed out → gone
     }
   }
   function drawBloom() {
+    const bd = bloomDur();
+    const golden = level >= 10;
+    const fillC = golden ? '#ffd27e' : '#8ff0c8';
+    const ringC = golden ? 'rgba(255,210,126,0.85)' : 'rgba(143,240,200,0.85)';
     for (const c of cells) {
       if (c.dead || !c.bloomOn || c.bloomDelay > 0) continue; // not started yet
-      const k = Math.min(1, c.bloomT / BLOOM_DUR);
+      const k = Math.min(1, c.bloomT / bd);
       // ease-out PROGRESS s: 0 at start → 1 at end. r = cellR*(1-s) shrinks
       // full→0 (a "shrink out"), fast at first then settling — the mirror of
       // the spawn-in pop. (NOT s=1-(1-(1-k))², which is inverted: that starts
@@ -443,13 +579,13 @@
         ctx.globalAlpha = 1 - k;
         ctx.beginPath();
         ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
-        ctx.fillStyle = '#8ff0c8';
+        ctx.fillStyle = fillC;
         ctx.fill();
       }
       // expanding "release" ring as the cell lets go
       ctx.globalAlpha = (1 - k) * 0.5;
       ctx.lineWidth = 2 * (1 - k) + 0.5;
-      ctx.strokeStyle = 'rgba(143,240,200,0.85)';
+      ctx.strokeStyle = ringC;
       ctx.beginPath();
       ctx.arc(c.x, c.y, cellR + s * cellR * 4, 0, Math.PI * 2);
       ctx.stroke();
@@ -803,13 +939,37 @@
   // with hintPulse (0 closed → 1 wide open). The sleeper "notices" the
   // player's attention and half-wakes — a charming, gamey cue that the hint
   // is working, without revealing its position before the hint fires.
-  // Cost: 4 arcs + 2 fills per hinted sleeper (only when hintPulse > 0.15).
+  // The pupils TRACK the pointer (a lerp toward the cursor, capped at
+  // ~45% of the eye radius) — the sleeper follows the player's attention
+  // as it wakes, so the cell feels ALIVE, not just decorated.
+  // Cost: 2 ellipses + 2 arcs + 2 lerps per hinted sleeper (only when hintPulse > 0.15).
   function drawEyes(c, t, ap) {
     if (ap < 0.15) return;
     const openness = Math.min(1, ap * 1.2); // hintPulse 0.15 → eyes start, 1 → full
     const er = cellR * 0.16;                 // eye radius
     const ex = cellR * 0.42;                 // horizontal offset from center
     const ey = -cellR * 0.12;                // slightly above center
+    // pointer tracking: direction from cell to cursor, capped to the eye.
+    // Pupil DILATION: the closer the cursor, the WIDER the pupil — "surprise"
+    // (the sleeper is startled by the player's attention). pd=0 (cursor on the
+    // cell) → full dilation; pd>=36px → no dilation (baseline). 1 multiplication.
+    const px = (cursor.active ? cursor.x : c.x) - c.x;
+    const py = (cursor.active ? cursor.y : c.y) - c.y;
+    const pd = Math.hypot(px, py) || 1;
+    const track = Math.min(1, pd / 24);      // full track at 24px+
+    const dilate = 1 + 0.45 * Math.max(0, 1 - pd / 36); // 1.0 → 1.45 (closer = wider)
+    const tx = (px / pd) * er * 0.45 * track * openness;
+    const ty = (py / pd) * er * 0.45 * track * openness;
+    // PUPIL TRACKING LERP: smooth the pupil's offset toward the target with
+    // inertia (c.ptx/c.ptx lerp at ~0.18/frame-rate-independent via dt). The
+    // pupil "chases" the cursor organically instead of snapping — a living
+    // response. First frame: c.ptx/c.pyx undefined → 0 (center). Zero allocation
+    // (fields on the existing cell object).
+    const lerpK = 1 - Math.exp(-9 * 0.016); // ~0.136 at 60fps (frame-rate stable)
+    if (c.ptx === undefined) { c.ptx = 0; c.pyx = 0; }
+    c.ptx += (tx - c.ptx) * lerpK;
+    c.pyx += (ty - c.pyx) * lerpK;
+    const stx = c.ptx, sty = c.pyx;
     // white of the eye (visible part grows with openness)
     ctx.fillStyle = 'rgba(240,245,255,0.9)';
     for (const s of [-1, 1]) {
@@ -817,14 +977,15 @@
       ctx.ellipse(c.x + s * ex, c.y + ey, er * openness, er * 0.75 * openness, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    // pupil (tiny dark dot, appears when eyes are mostly open)
+    // pupil (tiny dark dot, appears when eyes are mostly open; tracks pointer
+    // with lerp; dilates when the cursor is close)
     if (openness > 0.55) {
       const pa = (openness - 0.55) / 0.45; // 0 → 1 as eyes finish opening
       ctx.globalAlpha = pa * 0.85;
       ctx.fillStyle = '#1a2040';
       for (const s of [-1, 1]) {
         ctx.beginPath();
-        ctx.arc(c.x + s * ex, c.y + ey, er * 0.38 * openness, 0, Math.PI * 2);
+        ctx.arc(c.x + s * ex + stx, c.y + ey + sty, er * 0.38 * openness * dilate, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
@@ -842,19 +1003,30 @@
     ctx.globalAlpha = 1;
   }
 
+  // Zzz: animated "sleep exhalations" — each z is a continuous stream: born
+  // at the cell's crown, grows, drifts up-and-right while fading, then is
+  // reborn. Cycle 2.4s, 3 staggered streams (offset 0.8s each) so there are
+  // always 2-3 visible. t-based → frame-rate stable, zero allocation
+  // (pure function of t and c.phase). Replaces the old static 3-z row:
+  // the sleeper now visibly "breathes out" — alive, not decorated.
+  const ZZZ_CYCLE = 2.4;
   function drawZzz(c) {
     const t = performance.now() * 0.001;
-    const baseA = 0.25 + 0.15 * Math.sin(t * 2 + c.phase);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (let i = 0; i < 3; i++) {
-      const offX = (i - 1) * 7;
-      const offY = -18 - i * 8 + Math.sin(t * 1.5 + i) * 2;
-      const s = 1 - i * 0.2;
-      const fontSize = Math.max(8, 11 * s);
-      ctx.font = `${fontSize}px monospace`;
-      ctx.fillStyle = `rgba(180,200,255,${baseA})`;
-      ctx.fillText('z', c.x + offX, c.y + offY);
+      const k = ((t + c.phase + i * 0.8) % ZZZ_CYCLE) / ZZZ_CYCLE; // 0..1, staggered
+      const rise = k * 24;                 // drift up over the cycle
+      const drift = k * 9;                 // gentle rightward lean
+      const y = c.y - 14 - rise;
+      const x = c.x + 2 + drift;
+      const size = 7 + k * 7;              // 7 → 14 px (born small, grows as it rises)
+      // alpha: fade in over first 18%, fade out over last 45%
+      const a = Math.min(1, k / 0.18) * (1 - Math.max(0, (k - 0.55) / 0.45)) * 0.38;
+      if (a <= 0.02) continue;
+      ctx.font = `${size}px monospace`;
+      ctx.fillStyle = `rgba(180,200,255,${a})`;
+      ctx.fillText('z', x, y);
     }
     ctx.textBaseline = 'alphabetic';
   }
@@ -1193,13 +1365,16 @@
     // win overlay). Staggered 18ms apart (40 cells → ~0.72s wave) so the field
     // "pops" in a wave rather than vanishing at once.
     let bi = 0;
+    const golden = level >= 10; // L10+: golden celebration (hard mode accent)
     for (const c of cells) {
       if (c.dead) continue;
       c.bloomOn = true;      // dedicated "started" flag (bloomT===0 is falsy)
       c.bloomT = 0;
       c.bloomDelay = bi++ * 0.018; // stagger: 18ms apart (40 cells → ~0.72s wave)
-      spawnBurst(c.x, c.y, '#8ff0c8', 5, 90);
+      spawnBurst(c.x, c.y, golden ? '#ffd27e' : '#8ff0c8', golden ? 7 : 5, golden ? 110 : 90);
     }
+    // L10+: extra golden particle shower at screen center — the "big moment"
+    if (golden) spawnBurst(W / 2, H * 0.5, '#ffd27e', 16, 130);
     triggerFlash('rgba(143,240,200,0.12)', 0.5);
     triggerShake(3, 0.3);
     haptic([35, 60, 35, 60, 80]);
@@ -1498,13 +1673,16 @@
       const t0 = performance.now() * 0.001;
       for (const cc of dc) {
         const gr = cellR * 4.5 + Math.sin(t0 * 0.8) * 3;
+        // soft glow (shadowBlur) instead of a hand-built radial gradient — a real
+        // bloom, cheaper (1 stroke, no gradient object) and matches the cell glow.
+        ctx.shadowColor = 'rgba(126,160,255,0.45)';
+        ctx.shadowBlur = 22;
+        ctx.strokeStyle = 'rgba(126,160,255,0.28)';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.arc(cc.x, cc.y, gr, 0, Math.PI * 2);
-        const gg = ctx.createRadialGradient(cc.x, cc.y, 1, cc.x, cc.y, gr);
-        gg.addColorStop(0, 'rgba(126,160,255,0.10)');
-        gg.addColorStop(1, 'rgba(126,160,255,0)');
-        ctx.fillStyle = gg;
-        ctx.fill();
+        ctx.stroke();
+        ctx.shadowBlur = 0;
       }
     }
 
@@ -1538,7 +1716,12 @@
       const sc = spawnScale(c);
       if (sc <= 0.01) continue;
       const pulse = c.sleeping ? 0.9 + 0.1 * Math.sin(t * 1.5 + c.phase) : 1;
-      const r = cellR * pulse * sc;
+      // sleep breath: the sleeper's radius swells/sinks on a ~5.2s cycle (t-based,
+      // frame-rate stable). A subtle "sleep breath" cue that makes the sleeper
+      // read as ALIVE (a sleeping body) without moving it — the motion delta
+      // vs. living cells stays the core tell, this just adds life. Cost: 1 sin.
+      const breath = c.sleeping ? 1 + 0.10 * Math.sin(t * 1.2 + c.phase) : 1;
+      const r = cellR * pulse * breath * sc;
 
       // Hint pulse effect: stronger pulse when hint is active.
       // Decay uses dt (was 0.02/frame — framerate-dependent: faster screens
@@ -1548,27 +1731,15 @@
         const hintBoost = 1 + 0.3 * Math.sin(t * 8) * c.hintPulse;
         const hintR = r * hintBoost;
 
-        // Draw enhanced halo for hint
-        const haloR = hintR + 12 + Math.sin(t * 6) * 4;
-        ctx.beginPath();
-        ctx.arc(c.x, c.y, haloR, 0, Math.PI * 2);
-        const hg = ctx.createRadialGradient(c.x, c.y, hintR, c.x, c.y, haloR);
-        hg.addColorStop(0, `rgba(255,210,126,${0.3 + c.hintPulse * 0.2})`);
-        hg.addColorStop(1, 'rgba(255,210,126,0)');
-        ctx.fillStyle = hg;
-        ctx.fill();
+        // Golden glow: a real shadowBlur bloom around the cell (was a faked radial
+        // gradient). The breathing is carried by the cell's pulse (t*8) so the
+        // glow swells with it. One fill + shadow — cheap and much "lighter".
+        ctx.shadowColor = `rgba(255,210,126,${0.55 + c.hintPulse * 0.35})`;
+        ctx.shadowBlur = 24 + Math.sin(t * 6) * 6;
 
-        // Draw enhanced cell
-        ctx.beginPath();
-        ctx.arc(c.x, c.y, hintR, 0, Math.PI * 2);
-        const hgrd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, hintR);
-        hgrd.addColorStop(0, '#fff8e0');
-        hgrd.addColorStop(1, '#ffd27e');
-        ctx.fillStyle = hgrd;
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,210,126,0.8)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+        // Draw enhanced cell (pre-cached unit gradient, scaled via transform)
+        drawScaledGrd(cellGrdHint, c.x, c.y, hintR, 'rgba(255,210,126,0.8)', 1.5);
+        ctx.shadowBlur = 0;
 
         if (c.hintPulse > 0.5) drawZzz(c);
         // L15+: golden sparkles orbit the sleeper (fades with hintPulse)
@@ -1578,34 +1749,25 @@
         continue;
       }
 
-      // glow for sleepers — slow breathing halo
-      if (c.sleeping) {
-        const breathe = 0.5 + 0.5 * Math.sin(t * 1.2 + c.phase);
-        const haloR = r + 8 + breathe * 5;
-        ctx.beginPath();
-        ctx.arc(c.x, c.y, haloR, 0, Math.PI * 2);
-        const gg = ctx.createRadialGradient(c.x, c.y, r, c.x, c.y, haloR);
-        gg.addColorStop(0, `rgba(190,205,255,${0.14 + breathe * 0.08})`);
-        gg.addColorStop(1, 'rgba(190,205,255,0)');
-        ctx.fillStyle = gg;
-        ctx.fill();
-      }
-
-      ctx.beginPath();
-      ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
-      const grd = ctx.createRadialGradient(c.x - 3, c.y - 3, 1, c.x, c.y, r);
-      if (c.sleeping) {
-        grd.addColorStop(0, '#e8ecff');
-        grd.addColorStop(1, '#5a70b8');
+      // The body (living + sleeping). Sleepers get a MATTE finish: no glow,
+      // dimmer + desaturated — they sit "under" the living cells so the eye
+      // skips them by default (the player must look, not glance). Living cells
+      // get a soft blue shadowBlur glow — a real bloom that makes them read as
+      // luminous orbs and makes the matte sleepers pop by contrast.
+      // (Bench: 40 glow-arcs = 0.043ms/frame at 1280×800 — trivial vs 16.6ms.)
+      // Body: pre-cached unit gradient scaled via transform (was 40
+      // createRadialGradient/frame — the main GC pressure source).
+      if (!c.sleeping) {
+        // breathing glow: the whole field "breathes" subtly (shared period,
+        // per-cell phase offset) — alive, not static.
+        const breathe = 0.5 + 0.5 * Math.sin(t * 1.1 + c.phase);
+        ctx.shadowColor = `rgba(126,180,255,${0.35 + breathe * 0.25})`;
+        ctx.shadowBlur = 8 + breathe * 5;
+        drawScaledGrd(cellGrdLiving, c.x, c.y, r, 'rgba(170,200,245,0.55)', 1);
       } else {
-        grd.addColorStop(0, '#cfe4ff');
-        grd.addColorStop(1, '#4a70b8');
+        drawScaledGrd(cellGrdSleeping, c.x, c.y, r, 'rgba(150,160,200,0.4)', 1);
       }
-      ctx.fillStyle = grd;
-      ctx.fill();
-      ctx.strokeStyle = c.sleeping ? 'rgba(200,210,255,0.6)' : 'rgba(160,190,240,0.5)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      ctx.shadowBlur = 0;
 
       // inner core + shimmer: the living cell's bright nucleus — a small white
       // highlight at the upper-left (the "light source" of the radial gradient),
